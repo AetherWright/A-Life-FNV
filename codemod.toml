@@ -1,6 +1,6 @@
 id = "alife-fnv"
 name = "A-Life FNV | Mojave roads"
-version = "0.4.1"
+version = "0.5.0"
 api = "0.3"
 runtime = "wasm"
 component = "mod.wasm"

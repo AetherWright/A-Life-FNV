@@ -1,12 +1,44 @@
-# A-Life FNV · 0.4.1
+# A-Life FNV · 0.5.0
 
 A Rust code mod for **NVForever v0.10.1**. Six caravans, three patrols and three raiding parties travel between eight Mojave locations. One caravan or patrol at a time can become a pair of NPCs walking along its current route.
 
 [Implementation plan](docs/PLAN.md) · [Roadside encounters](src/guest/roadside.rs) · [Supplies](src/guest/roadside/supplies.rs) · [Shop deliveries](src/guest/shops.rs) · [Simulation](src/lib.rs) · [Map](src/map.rs)
 
+## Test road navigation
+
+Replace the previous version with 0.5.0 and restart NVForever. Use one copy on a separate save. Check `ALife_Status` after returning to gameplay. Old saves start with automatic navigation on all ten roads.
+
+**Quick check.** Stand near a bend along the Mojave Outpost–Primm highway. Use `ALife_Track 1` to check the NCR supply caravan's direction, then `ALife_Pass 1`. Resume gameplay. Use `ALife_Status` when the pair appears. Watch the leader take the bend, trade partway through and let the escort catch up. A group can meet you once per leg. For a natural pass, leave the party unstaged.
+
+| Walking status | How the mod chose the path |
+| --- | --- |
+| `recorded+mesh` or `recorded` | The road you walked supplies the turns. |
+| `road+mesh` or `road` | Nearby road objects suggest a local stretch. Check whether the leader stays on the pavement. |
+| `navmesh` | The game found a walkable path in the travel direction. It may cut across open country. |
+| `terrain` | The path query returned no points. The mod checked the ground along the approach and requested a direct walk. |
+
+The `+mesh` suffix indicates that the host supplied navigation points. An explicit error, a truncated path or an unsafe detour can prevent the spawn. Check the status line and location if a crossing fails. Automatic road detection is local. A long bend well away from a town-to-town line can miss the natural encounter radius.
+
+### Teach the map a road
+
+For the full Outpost–Primm run, start on the road near either town. Enter **`ALife_Record 1`** and walk or run the route you want the parties to use. Check `ALife_Road 1` along the way. At the other end use **`ALife_Record -1`**, check for “Survey complete” and save the game. Every party using road 1 now shares the recorded geometry in either direction. Active pairs keep their current short walk. Travel time, shipments and encounter limits stay the same.
+
+- Start and finish within 7,200 horizontal units of each town's simulation center. Stand on the intended route when starting and finishing. Recorded endpoints on different roads may be separated within a town.
+- Use `ALife_Record -2` to cancel. Waiting, fast travel, leaving the Mojave, gaps over 1,250 units or reloading can discard an unfinished recording. Previous completed roads survive. To replace a road, record it again and finish successfully.
+- To test a recorded bend use `ALife_Pass 1` near the middle of that road on a fresh leg. A staged pass far from the recording uses automatic navigation. To check actual map travel, stand at the bend without using `ALife_Pass`.
+- Use `ALife_Track` with a **party number** to see its current **road number**. The numbers are independent. For example, party 6 can use road 1.
+
+| Road | Endpoints | Road | Endpoints |
+| --- | --- | --- | --- |
+| 0 | Goodsprings – Primm | 5 | Novac – McCarran Gate |
+| 1 | Primm – Mojave Outpost | 6 | McCarran Gate – Nellis Approach |
+| 2 | Mojave Outpost – Nipton | 7 | McCarran Gate – Jacobstown |
+| 3 | Primm – Nipton | 8 | Jacobstown – Goodsprings |
+| 4 | Nipton – Novac | 9 | Goodsprings – McCarran Gate |
+
 ## Test a roadside stop
 
-1. Keep a disposable save from before the meeting. Replace the previous build with the new ZIP in MO2, or put just `codemod.toml` and `mod.wasm` in `codemods/alife-fnv/` under the NVForever home. Enable one copy and restart. Use `ALife_Status` to verify **0.4.1**.
+1. Keep a disposable save from before the meeting. Replace the previous build with the new ZIP in MO2, or put just `codemod.toml` and `mod.wasm` in `codemods/alife-fnv/` under the NVForever home. Enable one copy and restart. Use `ALife_Status` to verify **0.5.0**.
 2. Stand outdoors in the Mojave on fairly level open ground. If a party is already present, check its number. Use `ALife_End` and let the game run for a second to clear it. Run `ALife_Meet 0` and close the console to bring in a stationary trader and escort. Each group gets one encounter per road leg. Choose another unused caravan with water if necessary.
 3. Activate the trader. **Trade opens dialogue** with purified water for 10 caps and stimpaks for 35. Buy water and compare your inventory, caps and `ALife_Track 0`. With a six-unit shipment, buying one leaves five for the destination. The direct sale should work even when status reports two aliases. An empty shipment can still sell medical supplies.
 4. Check `ALife_Status`. **carried** means the trader holds the shipment. **manifest** means the live reference is still unknown. **partial** means at least one stack could not be confirmed. Direct purchases work in all three modes. Try the native barter option separately. The engine may filter the goods. Items you sell to temporary NPCs can disappear when the encounter ends.
@@ -44,6 +76,8 @@ NCR patrols draw one supply unit at departure. An empty town leaves its departin
 | --- | --- |
 | `ALife_Status` | Show version, party, mode, last request, actor states, available supplies and world totals. |
 | `ALife_Track 0` | Check route, progress, cargo, local danger and destination stock for IDs 0–11. |
+| `ALife_Road 1` | Check road, stored distance and recording progress. |
+| `ALife_Record 1` | Start recording road 1. Use -1 to finish or -2 to cancel. |
 | `ALife_Meet 0` | Stage a stationary caravan, IDs 0–5. |
 | `ALife_Pass 6` | Stage a passing caravan or patrol, IDs 0–8. |
 | `ALife_Talk` | Request the trader dialogue. |
@@ -58,8 +92,8 @@ A moving alias may have left its original coordinates. Use the interaction key f
 
 ## Limits of this build
 
-- A player confirmed direct purchases, movement, loot and natural encounters in 0.3.0. The 0.4.0 test showed that the code mod could not ask for the merchant container directly. The revised lookup in 0.4.1 uses the vanilla vendor cell, chest ownership and editor IDs. A load order that replaces a merchant's barter container can break that association. The revised lookup and new actor queries still need live testing.
-- The map uses straight lines between cell centers. Natural encounters now check for walkers on the next gameplay frame after streaming in at 3,200 units. The old walking cutoff was 1,400. A loaded neighboring cell can host the pair when a nearby static object identifies the correct grid square and world. Terrain, active combat, other encounters and cell availability can delay a swap. Local movement still depends on engine pathfinding.
+- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.5.0 pathing tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
+- Unrecorded journeys use straight lines between cell centers outside encounters. Natural encounters now check for walkers on the next gameplay frame after streaming in at 3,200 units. The old walking cutoff was 1,400. A loaded neighboring cell can host the pair when a nearby static object identifies the correct grid square and world. Terrain, active combat, other encounters and cell availability can delay a swap. Local movement still depends on engine pathfinding.
 - Water is strategic cargo. Stimpaks and caps belong to the encounter. A fall in carried water reduces the shipment, including losses to theft or native barter. Depositing extra goods never increases the shipment. A dead trader delivers nothing.
 - A passage lasts up to roughly 75 seconds of active walking checks. Interaction pauses movement for about 12 seconds. Corpses retire after roughly two minutes outside combat, on departure, time jumps or dismissal. A killed trader loses the shipment. Survivor injuries and deaths are not permanent across legs.
 - Single-player NVForever only. No game assets are included. The original FalloutNV executable and xNVSE cannot load this component.
@@ -97,4 +131,4 @@ From a fresh simulation at day zero, the deterministic seven-day run gives these
 | 1 | 141 | 27 | 15 |
 | 7 | 862 | 264 | 121 |
 
-The day-seven snapshot is 1,302 bytes. The test suite also checks a full year of daily save round trips. In-game runs starting at a different point in the hourly supply cycle can diverge.
+The day-seven simulation snapshot is 1,302 bytes. Each completed survey adds a separate save key of up to 18,432 bytes. The test suite also checks a full year of daily save round trips. In-game runs starting at a different point in the hourly supply cycle can diverge.

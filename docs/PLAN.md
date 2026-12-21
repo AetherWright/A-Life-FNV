@@ -100,6 +100,17 @@ The live test reached both Nash and Cliff but 0.4.0 reported no merchant contain
 - Inspect individual shops with the optional argument to ALife_Deliveries. Compare Nash (1) and Cliff (3) to Chet (0) as a control. The last attempt is per session. The bottle count persists.
 - Scan actors in the spawn cell twice at most, use the crosshair-target event and keep the private-base identity check. For adjacent spawns require a loaded static in the target grid square and verify GetParentWorldspace. If unavailable, wait for a closer pass.
 
+## 0.5.0 road navigation
+
+The live 0.4.1 test confirmed a delivery to Nash. Keep strategic arrivals and town stock independent of local path computation. Use two sources of geometry.
+
+1. [Surveys](../src/guest/survey.rs) record player positions in WastelandNV. Filter idle samples, reject discontinuities and validate both endpoints. Canonicalize direction. Each completed polyline has its own save key and [cumulative distances](../src/routes.rs). The projection advances by road fraction in the correct direction. Pass a single short target to the [wrapping world simulator](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p3h.rs#L263-L291). Keep abstract journey times unchanged.
+2. [Local navigation](../src/guest/roadside/navigation.rs) uses a short window from a recorded trail or checks nearby STAT and SCOL road pieces. Object origins only approximate a lane. Prefer forward progress and reject large gaps. The [Goodsprings road example](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/docs/spec-notes/physics.md#L3611) illustrates one naming convention. Without usable geometry, request a path along the travel heading.
+
+Simplify the short section to a 40-unit tolerance before asking the [live path provider](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvforever/src/nav.rs#L102-L124) about each leg. Validate endpoints, slopes and detour length. An empty response permits a fallback. An explicit path failure aborts the attempt before spending the encounter. Issue up to 64 targets as a [non-looping patrol](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-ai/src/carry.rs#L4752-L4797) and keep the escort following. When trading or fighting ends, drop passed targets. If a verified leader makes less than 60 units of progress in roughly ten active seconds, try replanning the first remaining segment once. The normal encounter timeout remains in force.
+
+For live verification, compare a staged pass on a corner with the same corner after a survey, then watch the reverse direction without staging. Check disappearing road meshes, bridge height, escort spacing and the transition back to strategic travel. Future work includes joining recorded endpoints across towns, sharing tested routes across saves and following a caravan through multiple consecutive walking windows.
+
 ## Implementation sequence
 
 ### 1. Make one road believable
@@ -133,7 +144,7 @@ Add supply categories, faction-controlled depots, finite reinforcements, wounded
 
 ## In-game acceptance tests
 
-Use a disposable save for the revised 0.4.1 encounter and delivery tests in the README and the checks below.
+Use a disposable save for the revised 0.5.0 encounter and delivery tests in the README and the checks below.
 
 | Scenario | What to check |
 | --- | --- |

@@ -43,6 +43,8 @@ def update(handle, pos, route, speed, payload):
 
 
 def script(name, params, result):
+    if name in ("ALife_Record","ALife_Road"):
+        return 17 if name=="ALife_Record" else 18
     if name in ("ALife_Shops","ALife_Deliveries"):
         assert len(params)==1 and params[0].optional == (name=="ALife_Deliveries")
         return 15 if name=="ALife_Shops" else 16
@@ -212,7 +214,7 @@ wagon().state = "materialized-online"
 road.visible = False
 tick(18)
 assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
-assert "0.4.1" in status_text() and "trader alias escort alias" in status_text()
+assert "0.5.0" in status_text() and "trader alias escort alias" in status_text()
 assert road.confidence == dict.fromkeys(road.actors, 4)
 guard = next(a for a in road.actors if a != road.trader)
 alias = road.aliases[road.trader]
@@ -635,4 +637,114 @@ event("before-save")
 event("game-loaded")
 tick(3)
 assert "sent 2" in inspect_shop(1) and road.writes == [(shelves[1], 2)]
+# Pathing. Reject a partial host path without spending a meeting or creating actors.
+def command(number, arg):
+    return invoke("call-function",number,[Variant("int",arg)],ctx).payload
+
+def passage():
+    event("new-game")
+    tick()
+    assert "queued" in command(13,1)
+    tick()
+    agent = next(a for a in agents.values() if getattr(a,"agent-key")=="mojave-01")
+    agent.state="materialized-online"
+    tick(2)
+
+road.nav=lambda a,b: [a]
+passage()
+assert "Incomplete navmesh" in status_text()
+assert not road.actors and not json.loads(saved["mojave"])["visited"][1]
+road.nav=lambda a,b: record(code="failed",message="No route")
+passage()
+assert "No route" in status_text() and not road.actors
+# Navigation mesh detours are preserved. Trading resumes ahead of the leader.
+def around_rock(a,b):
+    return [a,record(x=road.player.x-180.,y=road.player.y+190.,z=a.z),b]
+road.nav=around_rock
+passage()
+assert "navmesh (2 targets)" in status_text()
+assert len(road.paths[-1])==2
+turn,finish=road.paths[-1]
+assert turn.x==road.player.x-180.
+old=road.player
+road.player=turn
+activate(road.trader)
+tick()
+assert "paused" in status_text()
+tick(24)
+assert "navmesh (1 targets)" in status_text()
+assert road.moves[-1][1].x==finish.x
+road.player=old
+# Automatic mode. The road passes east of the player and turns north.
+def pos(dx,dy):
+    return record(x=road.player.x+dx,y=road.player.y+dy,z=8376.)
+road.nav=lambda a,b:[a,b]
+road.pavement={810:pos(-1300.,-900.),811:pos(120.,-80.),812:pos(240.,1750.)}
+passage()
+assert "road+mesh" in status_text()
+assert any(q.x==road.player.x+120. and q.y==road.player.y-80. for q in road.paths[-1])
+# The fake actor stays still. Only one recovery order is allowed.
+tick(42)
+assert "replanned stalled path" in status_text()
+after_retry = len(road.moves)
+tick(45)
+assert len(road.moves) == after_retry
+road.pavement.clear()
+event("new-game")
+days=0.
+tick()
+# Record from the Outpost to Primm. This synthetic route turns 90 degrees.
+assert "outdoors" in command(17,1)
+road.mojave=True
+assert "Start near" in command(17,1)
+road.player=record(x=-83968.,y=-100352.,z=8376.)
+assert "recording road 1" in command(17,1)
+assert "opposite town" in command(17,-1)
+for _ in range(56):
+    road.player.x+=512.
+    tick()
+for _ in range(88):
+    road.player.y+=512.
+    tick()
+assert "Survey complete" in command(17,-1)
+assert "recorded 73728 units" in command(18,1)
+assert "road 1" in command(8,1)
+measured = saved["road-v1-1"]
+assert "recording" in command(17,1)
+road.player.x += 8500.
+tick()
+assert "travel gap" in command(18,1) and measured == saved["road-v1-1"]
+event("before-save")
+event("game-loaded")
+days=(3.888888888888889/144)
+tick()
+agent=next(a for a in agents.values() if getattr(a,"agent-key")=="mojave-01")
+assert abs(agent.pos.x+55296.)<1. and abs(agent.pos.y+100352.)<1.
+assert agent.route[0].y>agent.pos.y
+road.player=record(x=-55296.,y=-100352.,z=8376.)
+agent.state="materialized-online"
+tick(2)
+assert "recorded+mesh (2 targets)" in status_text(),status_text()
+assert road.starts[road.trader].x < road.player.x
+assert road.paths[-1][-1].y > road.player.y
+assert all(q.x<=road.player.x and (q.y==road.player.y or q.x==road.player.x) for q in road.paths[-1])
+event("new-game")
+tick()
+assert "road-v1-1" not in saved and "automatic" in command(18,1)
+
+# Load ten maximum-size survey keys using the actual host call fuel limit.
+import struct
+towns = [(-18,0),(-14,-14),(-21,-25),(-8,-23),(5,-9),(-5,18),(6,29),(-27,22)]
+roads = [(0,1),(1,2),(2,3),(1,3),(3,4),(4,5),(5,6),(5,7),(7,0),(0,5)]
+for i,(src,dst) in enumerate(roads):
+    x,y = towns[src]
+    u,v = towns[dst]
+    saved[f"road-v1-{i}"] = b"".join(
+        struct.pack("<fff",(x+.5+(u-x)*j/1535)*4096,(y+.5+(v-y)*j/1535)*4096,8000.)
+        for j in range(1536))
+event("game-loaded")
+tick(12)
+for i in range(10):
+    assert "recorded" in command(18,i)
+
 print(f"Guest smoke test passed. Peak Wasmtime fuel per call = {max(fuel):,}")

@@ -1,5 +1,6 @@
 //! Deterministic strategic simulation. Only the Wasm adapter calls NVForever.
 pub mod map;
+pub mod routes;
 pub use map::Formation;
 use map::{center, ROADS, TOWNS};
 use serde::{Deserialize, Serialize};

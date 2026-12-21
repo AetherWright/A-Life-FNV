@@ -11,6 +11,7 @@ use nvforever_codemod::{
     v03::{SimAgentSnapshot, SimAgentState},
 };
 
+mod navigation;
 mod supplies;
 use supplies::Supplies;
 
@@ -309,7 +310,7 @@ struct Stop {
     pos: Vec3,
     owned: Resources,
     shop: Resources,
-    goal: Option<Vec3>,
+    walk: navigation::Walk,
     age: u16,
     corpse_age: u16,
     natural: bool,
@@ -340,9 +341,32 @@ impl Stop {
 
     fn station(&mut self) -> Result<()> {
         if !self.trader.dead() {
-            let order = match self.goal.filter(|_| self.pause == 0) {
-                Some(dest) => ai_patrols::order_move_to(self.trader.alias, dest, MoveSpeed::Walk),
-                None => ai_patrols::order_guard(self.trader.alias, self.pos, 128.),
+            let order = if self.pause > 0 || self.walk.bends.is_empty() {
+                ai_patrols::order_guard(self.trader.alias, self.pos, 128.)
+            } else {
+                if self.age > 0 {
+                    let at = self
+                        .trader
+                        .live
+                        .and_then(|id| refs::position(id).ok())
+                        .unwrap_or(self.pos);
+                    self.walk.resume(at);
+                }
+                if self.walk.bends.len() == 1 {
+                    ai_patrols::order_move_to(
+                        self.trader.alias,
+                        self.walk.bends[0],
+                        MoveSpeed::Walk,
+                    )
+                } else {
+                    ai_patrols::order_patrol(
+                        self.trader.alias,
+                        &self.walk.bends,
+                        false,
+                        MoveSpeed::Walk,
+                        0.,
+                    )
+                }
             };
             self.orders.0.push(order.map_err(message)?);
             if !self.guard.dead() {
@@ -534,7 +558,7 @@ impl Stop {
         // moving alias can be well past its spawn point by the time we meet.
         let reached = std::mem::take(&mut self.activated);
         self.available(if reached { 0. } else { dist })?;
-        if self.goal.is_some() {
+        if !self.walk.bends.is_empty() {
             if self.pause == 0 {
                 if let Some(pos) = self.trader.live.and_then(|id| refs::position(id).ok()) {
                     self.pos = pos;
@@ -625,7 +649,11 @@ impl Stop {
                 return Ok(false);
             }
         }
-        if !fighting && self.last_enemy.is_none() && self.goal.is_some() && !self.trader.dead() {
+        if !fighting
+            && self.last_enemy.is_none()
+            && !self.walk.bends.is_empty()
+            && !self.trader.dead()
+        {
             if self.pause > 0 {
                 self.pause -= 1;
                 if self.pause == 0 {
@@ -634,6 +662,15 @@ impl Stop {
                 }
             } else {
                 self.age = self.age.saturating_add(1);
+                if self.age.is_multiple_of(20) && self.age < 150 {
+                    if let Some(at) = self.trader.live.and_then(|id| refs::position(id).ok()) {
+                        if self.walk.stalled(at) {
+                            self.orders.release();
+                            self.station()?;
+                            self.feedback = "replanned stalled path".into();
+                        }
+                    }
+                }
                 if self.age >= 150
                     || (self.age > 6
                         && dist > 900.
@@ -641,7 +678,7 @@ impl Stop {
                             .trader
                             .live
                             .and_then(|id| refs::position(id).ok())
-                            .is_some_and(|p| distance(p, self.goal.unwrap()) < 130.))
+                            .is_some_and(|p| distance(p, *self.walk.bends.last().unwrap()) < 130.))
                 {
                     return Ok(false);
                 }
@@ -674,7 +711,7 @@ impl Roadside {
     pub fn status(&self) -> String {
         if let Some(s) = &self.stop {
             let kind = Formation::of(s.id);
-            let mode = if s.goal.is_none() {
+            let mode = if s.walk.bends.is_empty() {
                 "stop"
             } else if s.pause > 0 {
                 "paused"
@@ -694,8 +731,13 @@ impl Roadside {
                     s.supplies.mode()
                 )
             };
+            let path = if s.walk.bends.is_empty() {
+                String::new()
+            } else {
+                format!(" | {} ({} targets)", s.walk.mode, s.walk.bends.len())
+            };
             return format!(
-                "{} {mode} {} | {} | {leader} {} escort {}{cargo}",
+                "{} {mode} {} | {} | {leader} {} escort {}{cargo}{path}",
                 kind.label(),
                 s.id,
                 s.feedback,
@@ -945,7 +987,7 @@ impl Roadside {
         }
     }
 
-    pub fn tick(&mut self, w: &mut World, agents: &[SimAgentSnapshot]) {
+    pub fn tick(&mut self, w: &mut World, agents: &[SimAgentSnapshot], survey: &survey::Survey) {
         if self.end {
             self.reconcile(w);
             self.finish("Stop dismissed");
@@ -964,12 +1006,17 @@ impl Roadside {
             self.cooldown -= 1;
             return;
         }
-        if let Err(e) = self.try_stop(w, agents) {
+        if let Err(e) = self.try_stop(w, agents, survey) {
             self.finish(&e);
         }
     }
 
-    fn try_stop(&mut self, w: &mut World, agents: &[SimAgentSnapshot]) -> Result<()> {
+    fn try_stop(
+        &mut self,
+        w: &mut World,
+        agents: &[SimAgentSnapshot],
+        survey: &survey::Survey,
+    ) -> Result<()> {
         let online = |a: &SimAgentSnapshot| {
             a.world_id == WASTELAND_NV
                 && a.state == SimAgentState::MaterializedOnline
@@ -1013,12 +1060,7 @@ impl Roadside {
             if !online(a) || distance(a.pos, here) > 1500. {
                 return Ok(());
             }
-            Some((
-                id,
-                a,
-                positions(here, a.pos).ok_or("No safe ground for escort")?,
-                cell,
-            ))
+            Some((id, a, a.pos))
         } else {
             agents
                 .iter()
@@ -1028,28 +1070,36 @@ impl Roadside {
                     if !w.can_stop(id) || distance(a.pos, here) > STREAM_IN + 256. {
                         return None;
                     }
-                    let [x, y] = w.parties[id].position(0.);
+                    let p = w.parties[id];
+                    let [x, y] = survey
+                        .projection(p, 0.)
+                        .map(|([x, y, _], _, _)| [x, y])
+                        .unwrap_or_else(|| p.position(0.));
                     // Reject stale snapshots after waiting or a projected route change.
                     if (a.pos.x - x).hypot(a.pos.y - y) > 7200. {
                         return None;
                     }
-                    let anchor = if distance(here, a.pos) < 180. {
+                    let anchor = if distance(here, a.pos) < 180. && survey.get(p).is_none() {
                         approach(here, w.parties[id])?
                     } else {
                         a.pos
                     };
-                    let points = positions(here, anchor)?;
-                    Some((id, a, points, spawn_cell(here, cell, points[0])?))
+                    Some((id, a, anchor))
                 })
                 .min_by(|a, b| distance(here, a.1.pos).total_cmp(&distance(here, b.1.pos)))
         };
-        let Some((id, a, points, actor_cell)) = candidate else {
+        let Some((id, a, anchor)) = candidate else {
             return Ok(());
         };
-        let goal = if self.request.is_none() || self.passing {
-            Some(destination(here, points[0], w.parties[id]).ok_or("No safe onward terrain")?)
+        let p = w.parties[id];
+        let (points, actor_cell, walk) = if self.request.is_none() || self.passing {
+            navigation::passage(here, cell, anchor, p, survey.get(p), self.request.is_some())?
         } else {
-            None
+            (
+                positions(here, anchor).ok_or("No safe ground for escort")?,
+                cell,
+                navigation::Walk::default(),
+            )
         };
         let formation = Formation::of(id);
         if let std::collections::btree_map::Entry::Vacant(slot) = self.templates.entry(formation) {
@@ -1068,7 +1118,7 @@ impl Roadside {
             cell,
             pos: points[0],
             owned,
-            goal,
+            walk,
             age: 0,
             corpse_age: 0,
             natural: self.request.is_none(),

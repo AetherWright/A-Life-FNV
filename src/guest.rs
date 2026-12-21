@@ -1,6 +1,7 @@
 //! NVForever 0.3 gameplay guest. All sim handles belong to this session only.
 mod roadside;
 mod shops;
+mod survey;
 use super::*;
 use nvforever_codemod::{
     events, export_codemod_v03, game_time, log, script, storage,
@@ -54,9 +55,12 @@ struct Session {
     active: usize,
     road: roadside::Roadside,
     shops: shops::Shops,
+    survey: survey::Survey,
 }
 
 thread_local! {
+    static ROAD_ID: Cell<u32> = const {Cell::new(0)};
+    static RECORD_ID: Cell<u32> = const {Cell::new(0)};
     static SHOPS_ID: Cell<u32> = const { Cell::new(0) };
     static DELIVERIES_ID: Cell<u32> = const { Cell::new(0) };
     static BUY_ID: Cell<u32> = const { Cell::new(0) };
@@ -147,6 +151,20 @@ impl CodeModV03 for Mojave {
             )
             .map_err(|e| e.message)?,
         );
+        let road_command = |name: &str| {
+            script::register(
+                name,
+                &[script::Param {
+                    name: "road".into(),
+                    kind: script::ParamType::Int,
+                    optional: false,
+                }],
+                script::ParamType::Text,
+            )
+            .map_err(|e| e.message)
+        };
+        ROAD_ID.set(road_command("ALife_Road")?);
+        RECORD_ID.set(road_command("ALife_Record")?);
         SHOPS_ID.set(
             script::register(
                 "ALife_Shops",
@@ -237,6 +255,19 @@ impl CodeModV03 for Mojave {
     }
 
     fn call_function(id: u32, args: &[Value], _: &CallCtx) -> Result<Value, String> {
+        if id == ROAD_ID.get() || id == RECORD_ID.get() {
+            let n = args.first().and_then(Value::as_int).unwrap_or(-3);
+            return SESSION.with_borrow_mut(|s| {
+                if s.world.is_none() {
+                    return Ok(Value::Text(s.status()));
+                }
+                Ok(Value::Text(if id == RECORD_ID.get() {
+                    s.survey.command(n)
+                } else {
+                    s.survey.report(n as usize)
+                }))
+            });
+        }
         if id == SHOPS_ID.get() || id == DELIVERIES_ID.get() {
             return SESSION.with_borrow_mut(|s| {
                 if id == SHOPS_ID.get() {
@@ -308,9 +339,9 @@ impl CodeModV03 for Mojave {
                 let (from,to) = p.endpoints();
                 let i = index.unwrap();
                 let supply = if (6..8).contains(&i) && w.short[i-6] { " | short of supplies" } else { "" };
-                Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{}",
+                Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{} | road {}",
                     Formation::of(i).label(), p.role, TOWNS[from].0, TOWNS[to].0, p.progress, ROADS[p.road].2,
-                    p.cargo,w.risk[p.road],w.stock[to],CAP)))
+                    p.cargo,w.risk[p.road],w.stock[to],CAP,p.road)))
             });
         }
         Ok(Value::Text(SESSION.with_borrow(Session::status)))
@@ -344,6 +375,7 @@ impl Session {
         self.road.reset();
         *self = Self::default();
         if fresh {
+            survey::Survey::clear();
             if let Err(e) = storage::remove(KEY) {
                 log::write(log::Level::Warn, &e.message);
             }
@@ -375,6 +407,7 @@ impl Session {
         let now = time as u64;
         let first = self.world.is_none();
         if first {
+            self.survey.load();
             self.world = match storage::get(KEY) {
                 Some(data) => World::restore(&data),
                 None => Some(World::new(now)),
@@ -390,7 +423,9 @@ impl Session {
         };
         let changed = now > w.cursor;
         // Skip intermediate catch-up hops after sleep or fast travel.
-        if now.saturating_sub(w.cursor) > 1 {
+        let jumped = now.saturating_sub(w.cursor) > 1;
+        if jumped {
+            self.survey.sample(true);
             self.road.travel(w);
         }
         if w.advance_with_stop(now, self.road.id()) != 0 {
@@ -410,7 +445,8 @@ impl Session {
             .road
             .id()
             .map(|i| (i, w.can_stop(i), w.parties[i].cargo));
-        self.road.tick(w, &agents);
+        self.survey.sample(false);
+        self.road.tick(w, &agents, &self.survey);
         let mut active = 0;
         let mut error = None;
         for (id, p) in w.parties.iter().enumerate() {
@@ -418,21 +454,39 @@ impl Session {
                 continue;
             }
             let key = format!("mojave-{id:02}");
-            let [x, y] = p.position(fraction);
-            if self.road.suppress(id, [x, y], w.can_stop(id)) {
+            let (from, to) = p.endpoints();
+            let (pos, dest, length) = if let Some(([x, y, z], [tx, ty, tz], length)) =
+                self.survey.projection(*p, fraction)
+            {
+                (
+                    Vec3 { x, y, z },
+                    Vec3 {
+                        x: tx,
+                        y: ty,
+                        z: tz,
+                    },
+                    length,
+                )
+            } else {
+                let [x, y] = p.position(fraction);
+                let z = spatial_query::sample_terrain_height(x, y)
+                    .filter(|z| z.is_finite())
+                    .unwrap_or(8370.);
+                let [tx, ty] = center(to);
+                let [sx, sy] = center(from);
+                (
+                    Vec3 { x, y, z },
+                    Vec3 { x: tx, y: ty, z },
+                    (tx - sx).hypot(ty - sy),
+                )
+            };
+            if self.road.suppress(id, [pos.x, pos.y], w.can_stop(id)) {
                 continue;
             }
-            let z = spatial_query::sample_terrain_height(x, y)
-                .filter(|z| z.is_finite())
-                .unwrap_or(8370.);
-            let pos = Vec3 { x, y, z };
-            let (from, to) = p.endpoints();
-            let [tx, ty] = center(to);
-            let route = [Vec3 { x: tx, y: ty, z }];
-            // Let the engine interpolate toward one endpoint between corrections.
-            let [sx, sy] = center(from);
-            let speed = ((tx - sx).hypot(ty - sy) * scale / (600.0 * f32::from(ROADS[p.road].2)))
-                .clamp(0., 2000.);
+            // Engine routes wrap. Give it only the next short target and
+            // correct by distance along the road on the next projection.
+            let route = [dest];
+            let speed = (length * scale / (600. * f32::from(ROADS[p.road].2))).clamp(0., 2000.);
             let payload = format!("{:?} {from}->{to} cargo={}", p.role, p.cargo).into_bytes();
             let result = if let Some(a) = agents.iter().find(|a| a.agent_key == key) {
                 world_sim::update_sim_agent(

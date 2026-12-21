@@ -28,6 +28,10 @@ class Road:
         self.stock = {}
         self.bag = {15: 500}
         self.moves = []
+        self.paths = []
+        self.nav = lambda a,b: []
+        self.mojave = False
+        self.pavement = {}
         self.starts = {}
         self.probe = False
         self.buffered = None
@@ -130,6 +134,11 @@ class Road:
             return Variant("err", record(code="failed", message="dialogue rejected"))
         return Variant("ok", self.resource("dialogue-tree"))
 
+    def patrol(self, actor, points, loop, speed, wait):
+        assert speed == "walk" and not loop and wait == 0 and 1<len(points)<=64
+        self.paths.append(points)
+        return self.move(actor,points[-1],speed)
+
     def move(self, actor, dest, speed):
         assert speed == "walk"
         self.moves.append((self.resolve_alias(actor), dest))
@@ -165,10 +174,12 @@ class Road:
             assert ref in self.shelves and args == [Variant("form",0x151A3)]
             return Variant("number",float(self.count(ref,0x151A3)))
         if name == "GetParentWorldspace":
-            return Variant("form",0xDA726) if ref==602 else Variant("none")
+            return Variant("form",0xDA726) if ref==602 or (ref==20 and self.mojave) else Variant("none")
         raise AssertionError(f"unsupported code-mod function {name}")
 
     def refs_in_radius(self, pos, radius, types, limit):
+        if types == ["STAT", "SCOL"]:
+            return list(self.pavement)
         if types == ["STAT"]:
             self.anchor = pos
             return [600,601,602] if self.buffered else []
@@ -207,18 +218,20 @@ class Road:
         return {
             "resolve": lambda plugin, local: local,
             "by-editor-id": self.named.get,
-            "editor-id": self.edids.get,
+            "editor-id": lambda i: "WastelandRoadStraightLongB" if i == 0xBCDE else self.edids.get(i),
             "form-type": lambda f: ("NPC_" if f in (0x15C4DA, 0xED4D1,303,304) or f in self.vendors.values()
                                     else "CELL" if f==self.vendor_cell
                                     else "CONT" if f==500
                                     else "FACT" if f in (301,302)
                                     else "AMMO" if f in (305,306) else "ALCH"),
             "order-move-to": self.move,
+            "order-patrol": self.patrol,
+            "find-navmesh-path": lambda a,b: self.nav(a,b),
             "call": self.call,
             "add": self.add,
             "remove": self.remove,
             "player": lambda: 20,
-            "position": lambda ref: Variant("ok", self.anchor if ref in (601,602) else self.player),
+            "position": lambda ref: Variant("ok", self.anchor if ref in (601,602) else self.pavement.get(ref,self.player)),
             "cell": lambda ref: self.cell if ref == 20 else (self.vendor_cell if ref in self.shelves or ref == 0x404 else 102),
             "sample-terrain-height": lambda x, y: self.terrain,
             "is-dead": lambda a: self.live(a) in self.dead,
@@ -229,7 +242,7 @@ class Road:
             "refs-in-radius": self.refs_in_radius,
             "set-confidence": self.layer,
             "clear-layer": self.clear_layer,
-            "base": lambda ref: (500 if ref in self.shelves or ref == 0x404 else self.vendors.get(ref,self.actors.get(ref,0x15C4DA))),
+            "base": lambda ref: (0xBCDE if ref in self.pavement else 500 if ref in self.shelves or ref == 0x404 else self.vendors.get(ref,self.actors.get(ref,0x15C4DA))),
             "define-faction": self.define,
             "define-npc": self.define,
             "spawn-world-ref": self.spawn,
