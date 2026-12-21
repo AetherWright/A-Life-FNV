@@ -29,14 +29,19 @@ class Road:
         self.bag = {15: 500}
         self.moves = []
         self.starts = {}
-        self.look = None
         self.probe = False
         self.buffered = None
         self.vendors = {0x104C79:0x104C78,0xE2882:0xDA729,0x140DA9:0x13D6A7,0x8CD28:0x8CD27}
-        self.boxes = {vendor: 0x400+i for i,vendor in enumerate(self.vendors)}
+        self.boxes = dict(zip(self.vendors, [0x104C7A, 0x401, 0x402, 0x403]))
+        self.vendor_cell = 0x512
+        self.owners = dict(zip(self.boxes.values(), self.vendors.values()))
+        self.owners[0x402] = None
+        self.edids = {0x402: "VendorContainerLaceyREF"}
+        self.scans = 0
+        self.walk = []
         self.shelves = {c: {100: 73} for c in self.boxes.values()}
         self.writes = []
-        self.named = {"NCRFactionNV": 301,"VCaesarsLegionFaction": 302,
+        self.named = {"NVVendorChestsCell":self.vendor_cell, "NCRFactionNV": 301,"VCaesarsLegionFaction": 302,
                       "LvlNCRTrooper": 303,"LvlLegionRaiderMelee": 304,
                       "Ammo9mm": 305, "Ammo556mm": 306}
         self.opened = []
@@ -131,27 +136,43 @@ class Road:
         return self.order(actor)
 
     def call(self, name, ref, args):
-        if name == "GetMerchantContainer":
-            assert ref in self.vendors
+        # Only the code-mod gameplay dispatcher is available, not the
+        # game's full extender registry. Reject unsupported verbs.
+        if name == "GetFirstRefInCell" and args[1] == Variant("int",200):
+            assert args[0].payload in (101,102)
+            self.walk = list(self.actors) if self.probe else []
+            return Variant("form", 12)
+        if name == "GetFirstRefInCell":
+            assert args == [Variant("form", self.vendor_cell), Variant("int", 27)]
+            self.scans += 1
+            self.walk = list(self.shelves)
+            if self.fail == "scan":
+                return record(code="failed", message="unsupported")
+            if self.fail == "foreign":
+                self.walk = [0xFE000099]
             if self.fail == "missing":
-                return Variant("none")
-            return Variant("form", 0xFF000099 if self.fail=="foreign" else self.boxes[ref])
+                self.walk = []
+            if self.fail == "ambiguous":
+                self.walk.append(0x404)
+            if self.fail == "limit":
+                self.walk.extend([0xFE000099] * 256)
+        if name in ("GetFirstRefInCell", "GetNextRef"):
+            return Variant("form", self.walk.pop(0)) if self.walk else Variant("none")
+        if name == "GetOwner":
+            o = self.owners.get(ref, self.vendors[0xE2882])
+            return Variant("form", o) if o else Variant("none")
         if name == "GetItemCount":
             assert ref in self.shelves and args == [Variant("form",0x151A3)]
             return Variant("number",float(self.count(ref,0x151A3)))
         if name == "GetParentWorldspace":
-            return Variant("none")
-        if name == "GetExteriorCell":
-            assert args == [Variant("form",0xDA726),Variant("int",-18),Variant("int",1)]
-            return Variant("form",self.buffered) if self.buffered else Variant("none")
-        if name == "FindClosestActor":
-            assert len(args)==6 and args[-1].payload==384.
-            if self.probe:
-                return Variant("form", next(i for i in self.actors if
-                    self.starts[i].x==args[0].payload and self.starts[i].y==args[1].payload))
-            return Variant("form",12)  # vanilla bystander
-        assert name == "GetCrosshairRef"
-        return Variant("form", self.look) if self.look else Variant("none")
+            return Variant("form",0xDA726) if ref==602 else Variant("none")
+        raise AssertionError(f"unsupported code-mod function {name}")
+
+    def refs_in_radius(self, pos, radius, types, limit):
+        if types == ["STAT"]:
+            self.anchor = pos
+            return [600,601,602] if self.buffered else []
+        return list(self.actors) if self.ref_visible else []
 
     def count(self, holder, item):
         if holder in self.shelves:
@@ -186,7 +207,9 @@ class Road:
         return {
             "resolve": lambda plugin, local: local,
             "by-editor-id": self.named.get,
+            "editor-id": self.edids.get,
             "form-type": lambda f: ("NPC_" if f in (0x15C4DA, 0xED4D1,303,304) or f in self.vendors.values()
+                                    else "CELL" if f==self.vendor_cell
                                     else "CONT" if f==500
                                     else "FACT" if f in (301,302)
                                     else "AMMO" if f in (305,306) else "ALCH"),
@@ -195,18 +218,18 @@ class Road:
             "add": self.add,
             "remove": self.remove,
             "player": lambda: 20,
-            "position": lambda ref: Variant("ok", self.player),
-            "cell": lambda ref: self.cell if ref == 20 else 102,
+            "position": lambda ref: Variant("ok", self.anchor if ref in (601,602) else self.player),
+            "cell": lambda ref: self.cell if ref == 20 else (self.vendor_cell if ref in self.shelves or ref == 0x404 else 102),
             "sample-terrain-height": lambda x, y: self.terrain,
             "is-dead": lambda a: self.live(a) in self.dead,
             "in-combat": lambda a: self.live(a) in self.combat,
             "is-disabled": lambda ref: False,
             "distance": lambda a, b: 300. if self.nearby else 4100.,
             "actors-in-radius": self.nearby_ids,
-            "refs-in-radius": lambda *args: list(self.actors) if self.ref_visible else [],
+            "refs-in-radius": self.refs_in_radius,
             "set-confidence": self.layer,
             "clear-layer": self.clear_layer,
-            "base": lambda ref: (500 if ref in self.shelves else self.vendors.get(ref,self.actors.get(ref,0x15C4DA))),
+            "base": lambda ref: (500 if ref in self.shelves or ref == 0x404 else self.vendors.get(ref,self.actors.get(ref,0x15C4DA))),
             "define-faction": self.define,
             "define-npc": self.define,
             "spawn-world-ref": self.spawn,

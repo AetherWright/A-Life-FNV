@@ -17,6 +17,33 @@ const STREAM_IN: f32 = 3200.;
 const KEY: &str = "mojave";
 const WASTELAND_NV: u32 = 0x000D_A726;
 
+// The host owns one shared iterator. Never carry it across callbacks or
+// invoke another walk inside it. Reject truncated results as ambiguous.
+fn cell_refs(cell: u32, kind: i32, limit: usize) -> Result<Vec<u32>, &'static str> {
+    let mut ids = Vec::new();
+    let mut next = script::call(
+        "GetFirstRefInCell",
+        None,
+        &[Value::Form(cell), Value::Int(kind)],
+    );
+    loop {
+        match next {
+            Ok(Value::None | Value::Form(0)) => return Ok(ids),
+            Ok(Value::Form(id)) if ids.len() < limit => ids.push(id),
+            Ok(Value::Form(_)) => return Err("cell scan limit"),
+            Err(e) => {
+                log::write(
+                    log::Level::Warn,
+                    &format!("A-Life cell scan: {}", e.message),
+                );
+                return Err("cell scan failed");
+            }
+            _ => return Err("unexpected scan result"),
+        }
+        next = script::call("GetNextRef", None, &[]);
+    }
+}
+
 struct Mojave;
 #[derive(Default)]
 struct Session {
@@ -62,6 +89,7 @@ impl CodeModV03 for Mojave {
             })
             .map_err(|e| e.message)?;
         }
+        events_v02::subscribe(EventKindV02::CrosshairTarget).map_err(|e| e.message)?;
         events_v02::subscribe(EventKindV02::CustomActivate).map_err(|e| e.message)?;
         TRADE_ID.set(
             script::register("ALife_Trade", &[], script::ParamType::Text).map_err(|e| e.message)?,
@@ -132,8 +160,16 @@ impl CodeModV03 for Mojave {
             .map_err(|e| e.message)?,
         );
         DELIVERIES_ID.set(
-            script::register("ALife_Deliveries", &[], script::ParamType::Text)
-                .map_err(|e| e.message)?,
+            script::register(
+                "ALife_Deliveries",
+                &[script::Param {
+                    name: "shop".into(),
+                    kind: script::ParamType::Int,
+                    optional: true,
+                }],
+                script::ParamType::Text,
+            )
+            .map_err(|e| e.message)?,
         );
         END_ID.set(
             script::register("ALife_End", &[], script::ParamType::Text).map_err(|e| e.message)?,
@@ -163,7 +199,11 @@ impl CodeModV03 for Mojave {
     }
 
     fn on_event_v02(event: EventV02) {
-        if let EventV02::CustomActivate(e) = event {
+        if let EventV02::CrosshairTarget(e) = event {
+            if let Some(id) = e.current {
+                SESSION.with_borrow_mut(|s| s.road.loaded(id));
+            }
+        } else if let EventV02::CustomActivate(e) = event {
             if e.actor == nvforever_codemod::refs::player() {
                 SESSION.with_borrow_mut(|s| {
                     s.road.request_trade(Some(e.target), true);
@@ -213,6 +253,11 @@ impl CodeModV03 for Mojave {
                         w.retail.due = [0; 4];
                     }
                     s.save();
+                } else if let Some(shop) = args.first().and_then(Value::as_int) {
+                    let Some(w) = &s.world else {
+                        return Ok(Value::Text(s.status()));
+                    };
+                    return Ok(Value::Text(s.shops.inspect(w, shop as usize)));
                 }
                 Ok(Value::Text(
                     s.world

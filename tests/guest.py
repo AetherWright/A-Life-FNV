@@ -44,6 +44,7 @@ def update(handle, pos, route, speed, payload):
 
 def script(name, params, result):
     if name in ("ALife_Shops","ALife_Deliveries"):
+        assert len(params)==1 and params[0].optional == (name=="ALife_Deliveries")
         return 15 if name=="ALife_Shops" else 16
     if name in ("ALife_Trade","ALife_Talk"):
         return 11 if name == "ALife_Trade" else 12
@@ -211,7 +212,7 @@ wagon().state = "materialized-online"
 road.visible = False
 tick(18)
 assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
-assert "0.4.0" in status_text() and "trader alias escort alias" in status_text()
+assert "0.4.1" in status_text() and "trader alias escort alias" in status_text()
 assert road.confidence == dict.fromkeys(road.actors, 4)
 guard = next(a for a in road.actors if a != road.trader)
 alias = road.aliases[road.trader]
@@ -427,10 +428,10 @@ alias = road.aliases[road.trader]
 event("death", record(actor=alias,killer=None))
 assert not any(k in ("activator-prompt","dialogue-tree","vendor") for k,_ in road.resources.values())
 assert water not in road.stock
-road.look = road.trader
+assert "crosshair-target" in subscriptions
+invoke("on-event-v02", Variant("crosshair-target",record(previous=None,current=road.trader)))
 tick(5)
 assert road.stock[water] == 6
-road.look = None
 road.visible = True
 event("game-loaded")
 
@@ -450,7 +451,7 @@ assert road.stock[water] == 5 and road.stock[stim] == 4
 event("game-loaded")
 
 # Natural crossing from an adjacent exterior cell. A streaming event wakes
-# the next ordinary frame. The physics queries see only bystanders.
+# the next ordinary frame. Actor queries in the cell see the pair before the physics snapshot.
 event("new-game")
 tick()
 road.visible = False
@@ -545,6 +546,15 @@ assert not road.writes
 event("new-game")
 tick()
 assert "Shops off" in invoke("call-function",16,[],ctx).payload
+def inspect_shop(i):
+    return invoke("call-function", 16, [Variant("int", i)], ctx).payload
+assert road.scans == 0
+assert "00104C7A (placed)" in inspect_shop(0)
+assert "00000401 (owner)" in inspect_shop(1)
+assert "00000402 (ref)" in inspect_shop(2)
+assert "00000403 (owner)" in inspect_shop(3)
+assert "Use 0" in inspect_shop(4)
+assert road.scans == 1 and not road.writes
 assert "Shops on" in invoke("call-function",15,[Variant("int",1)],ctx).payload
 seed=json.loads(saved["mojave"])
 for i,(r,reverse,progress) in enumerate([(0,True,11),(1,True,9),(2,True,10),(5,True,23)]):
@@ -561,6 +571,8 @@ road.shelves[shelves[0]][water]=7
 road.shelves[shelves[1]][water]=8
 result=deliveries()
 assert result["retail"]["sent"]==[1,0,2,2]
+assert "shelf full" in inspect_shop(1)
+assert "Lacey received 2" in inspect_shop(2)
 assert [result["stock"][t] for t in (0,1,2,4)]==[18,16,17,14]
 assert all(b[100]==73 for b in road.shelves.values())
 assert road.writes==[(shelves[0],1),(shelves[2],2),(shelves[3],2)]
@@ -570,19 +582,57 @@ tick(5)
 assert not road.writes
 assert "Shops off" in invoke("call-function",15,[Variant("int",0)],ctx).payload
 assert not json.loads(saved["mojave"])["retail"]["enabled"]
-for failure in ("foreign","missing","vendor"):
+# Even without enumeration, the independently known Chet chest is valid.
+for failure in ("foreign","missing","scan","limit"):
     road.fail=failure
     for b in road.shelves.values(): b[water]=0
     result=deliveries()
-    assert result["retail"]["sent"]==[0]*4
-    assert result["retail"]["due"]==[0]*4
-    assert [result["stock"][t] for t in (0,1,2,4)]==[19,16,19,16]
-    if failure!="vendor": assert not road.writes
-    else: assert len(road.writes)==4
+    assert result["retail"]["sent"]==[2,0,0,0]
+    assert road.writes == [(shelves[0],2)]
     road.writes.clear()
+    assert "scanned" in inspect_shop(1)
+road.fail="ambiguous"
+result=deliveries()
+assert "ambiguous" in inspect_shop(1) and result["retail"]["sent"][1]==0
+road.writes.clear()
+# The container EDID must never override a conflicting owner.
+road.fail=None
+road.owners[0x402] = road.vendors[0xE2882]
+result=deliveries()
+assert result["retail"]["sent"][2]==0
+road.owners[0x402] = None
+road.writes.clear()
+road.fail = "vendor"
+for b in road.shelves.values(): b[water] = 0
+result = deliveries()
+assert result["retail"]["sent"] == [0]*4
+assert result["retail"]["due"] == [0]*4
+assert [result["stock"][t] for t in (0,1,2,4)] == [19,16,19,16]
+assert len(road.writes) == 4
+road.writes.clear()
 road.fail=None
 seed["parties"][0]["cargo"]=0
 road.dead.add(0x140DA9)
 result=deliveries()
 assert result["retail"]["sent"]==[0,2,0,2]
+# Two hours of normal travel from a fresh simulation. The console probe
+# must not trigger a delivery, even if the first scan is unavailable.
+event("new-game")
+days = 0.
+tick()
+road.writes.clear()
+road.fail = "scan"
+assert "cell scan failed" in inspect_shop(1)
+road.fail = None
+assert "Shops on" in invoke("call-function",15,[Variant("int",1)],ctx).payload
+assert "Nash | chest" in inspect_shop(1) and not road.writes
+days = 2 / 24
+tick(3)
+assert "Nash received 2" in inspect_shop(1)
+assert road.writes == [(shelves[1], 2)]
+road.shelves[shelves[1]][water] -= 1
+event("before-save")
+event("game-loaded")
+tick(3)
+assert "sent 2" in inspect_shop(1) and road.writes == [(shelves[1], 2)]
 print(f"Guest smoke test passed. Peak Wasmtime fuel per call = {max(fuel):,}")

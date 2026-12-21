@@ -91,6 +91,15 @@ The opt-in pilot uses four [merchant identities](../src/guest/shops.rs). Require
 
 Only positive cargo accepted by the destination creates a delivery opportunity. After catch-up, transfer at most two units per eligible shop, leaving at most eight bottles on its shelf. Subtract the observed gain from the depot. Clear the opportunity even on failure so a player purchase or reload cannot trigger a refill. Compare the log, per-save totals and real barter inventory before expanding to ammunition, medicine or price changes.
 
+## 0.4.1 code-mod API correction
+
+The live test reached both Nash and Cliff but 0.4.0 reported no merchant container. The mock exposed functions from the full game dispatcher. NVForever v0.10.1 limits [code-mod script calls](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-codemod/src/runtime.rs#L2821-L2844) to static gameplay handlers and a [subset of extender modules](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-game/src/functions/codemod.rs#L210-L228). That subset omits the modules implementing GetMerchantContainer, GetExteriorCell, FindClosestActor and GetCrosshairRef. The test double now rejects all four.
+
+- Walk [persistent containers](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-game/src/nvse_refs.rs#L63-L87) in NVVendorChestsCell using GetFirstRefInCell and GetNextRef. Filter to the base master, matching cell, CONT base and a unique candidate by GetOwner or exact vendor editor ID. Chet's [observed stock reference](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/docs/spec-notes/simulation.md#L286) provides an independent lookup. Reject conflicting ownership. Cache matches only for this session and recheck each target at delivery.
+- The [barter menu](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/menu.rs#L356-L365) can honor scripts that redirect or clear the placed container. This build cannot see that override. Compare a confirmed addition to the visible stock before relying on a particular load order. Delivery attempts skipped in 0.4.0 are never replayed.
+- Inspect individual shops with the optional argument to ALife_Deliveries. Compare Nash (1) and Cliff (3) to Chet (0) as a control. The last attempt is per session. The bottle count persists.
+- Scan actors in the spawn cell twice at most, use the crosshair-target event and keep the private-base identity check. For adjacent spawns require a loaded static in the target grid square and verify GetParentWorldspace. If unavailable, wait for a closer pass.
+
 ## Implementation sequence
 
 ### 1. Make one road believable
@@ -124,7 +133,7 @@ Add supply categories, faction-controlled depots, finite reinforcements, wounded
 
 ## In-game acceptance tests
 
-Use a disposable save for the revised 0.4.0 encounter and delivery tests in the README and the checks below.
+Use a disposable save for the revised 0.4.1 encounter and delivery tests in the README and the checks below.
 
 | Scenario | What to check |
 | --- | --- |

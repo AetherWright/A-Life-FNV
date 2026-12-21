@@ -171,12 +171,26 @@ fn spawn_cell(here: Vec3, current: u32, anchor: Vec3) -> Option<u32> {
     if same_grid(here, anchor) {
         return Some(current);
     }
-    let grid = |n: f32| Value::Int((n / 4096.).floor() as i32);
-    let args = [Value::Form(WASTELAND_NV), grid(anchor.x), grid(anchor.y)];
-    match script::call("GetExteriorCell", None, &args) {
-        Ok(Value::Form(cell)) if cell != 0 => Some(cell),
-        _ => None,
-    }
+    // GetExteriorCell is unavailable to code mods. A nearby static in the
+    // same grid square can identify the loaded exterior cell.
+    let ids = spatial_query::refs_in_radius(anchor, 1800., &["STAT".into()], 16).ok()?;
+    ids.into_iter().find_map(|id| {
+        let p = refs::position(id).ok()?;
+        if !same_grid(p, anchor) {
+            return None;
+        }
+        let cell = refs::cell(id).ok()?;
+        if cell == 0
+            || cell == current
+            || !matches!(
+                script::call("GetParentWorldspace", Some(id), &[]),
+                Ok(Value::Form(WASTELAND_NV))
+            )
+        {
+            return None;
+        }
+        Some(cell)
+    })
 }
 
 fn positions(player: Vec3, anchor: Vec3) -> Option<[Vec3; 2]> {
@@ -308,7 +322,7 @@ struct Stop {
     feedback: String,
     orders: Resources,
     scan_delay: u8,
-    spawn_points: [Vec3; 2],
+    actor_cell: u32,
     probes: u8,
     supplies: Supplies,
     activated: bool,
@@ -434,14 +448,6 @@ impl Stop {
         }
     }
 
-    fn crosshair(&mut self) {
-        if self.trader.live.is_none() {
-            if let Ok(Value::Form(id)) = script::call("GetCrosshairRef", None, &[]) {
-                self.observe(id);
-            }
-        }
-    }
-
     fn scan(&mut self) {
         if self.trader.live.is_some() && self.guard.live.is_some() {
             return;
@@ -451,26 +457,12 @@ impl Stop {
             return;
         }
         self.scan_delay = 3;
-        if Formation::of(self.id).merchant() {
-            self.crosshair();
-        }
-        // This script query uses the loaded cell index, independent of
-        // the physics snapshot. A nearby actor is only a candidate.
+        // Type 200 enumerates actors. This also works when no spatial
+        // snapshot is attached. Reject all but the two private NPC bases.
         if self.probes > 0 {
             self.probes -= 1;
-            for (i, p) in self.spawn_points.into_iter().enumerate() {
-                if [self.trader.live, self.guard.live][i].is_some() {
-                    continue;
-                }
-                let args = [
-                    Value::Number(p.x.into()),
-                    Value::Number(p.y.into()),
-                    Value::Number(p.z.into()),
-                    Value::Int(1),
-                    Value::Int(0),
-                    Value::Number(384.),
-                ];
-                if let Ok(Value::Form(id)) = script::call("FindClosestActor", None, &args) {
+            if let Ok(ids) = cell_refs(self.actor_cell, 200, 96) {
+                for id in ids {
                     self.observe(id);
                 }
             }
@@ -777,13 +769,6 @@ impl Roadside {
             }
         }
         s.activated = target.is_some() && talk;
-        if s.activated {
-            s.crosshair();
-            if s.trader.dead() {
-                s.close_shop();
-                return "Trader unavailable".into();
-            }
-        }
         s.request = Some(talk);
         s.feedback = "interaction queued".into();
         s.feedback.clone()
@@ -1097,7 +1082,7 @@ impl Roadside {
             feedback: "ready".into(),
             orders: Resources::default(),
             scan_delay: 0,
-            spawn_points: points,
+            actor_cell,
             probes: 2,
             supplies: Supplies::new(t, w.parties[id].cargo),
             activated: false,
