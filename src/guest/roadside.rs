@@ -136,6 +136,12 @@ struct Stop {
     owned: Resources,
     // activate.rs maps a live ref back to the guest alias when opening dialogue.
     trader_alias: Option<u32>,
+    guard_alias: Option<u32>,
+    request: Option<bool>,
+    last_enemy: Option<u32>,
+    defense_age: u8,
+    feedback: String,
+    orders: Resources,
     live: Option<[u32; 2]>,
     attempts: u8,
     water: u32,
@@ -162,6 +168,8 @@ impl Stop {
             .map_err(message)?;
             if base == templates.bases[0] {
                 self.trader_alias = Some(actor.ref_id);
+            } else {
+                self.guard_alias = Some(actor.ref_id);
             }
             self.owned.0.push(actor.handle);
         }
@@ -187,10 +195,10 @@ impl Stop {
         if actors::is_dead(trader) || actors::is_dead(guard) {
             return Err("Actor died before setup".into());
         }
-        self.owned
+        self.orders
             .0
             .push(ai_patrols::order_guard(trader, self.pos, 128.).map_err(message)?);
-        self.owned
+        self.orders
             .0
             .push(ai_patrols::order_follow(guard, trader, 112.).map_err(message)?);
         let mut stock = vec![VendorItem {
@@ -226,8 +234,47 @@ impl Stop {
             )
             .map_err(message)?,
         );
+        self.owned.0.push(
+            dialogue_audio::register_activator_prompt(
+                nvforever_codemod::v02::ActivatorTarget::WorldRef(trader),
+                "Road Trader",
+                "Trade",
+            )
+            .map_err(message)?,
+        );
         self.live = Some([trader, guard]);
         Ok(true)
+    }
+
+    fn interact(&mut self, talk: bool) -> Result<()> {
+        let [trader, guard] = self.live.ok_or("Waiting for actors")?;
+        let player = refs::player();
+        if actors::is_dead(trader) || refs::is_disabled(trader) {
+            return Err("Trader unavailable".into());
+        }
+        if actors::in_combat(trader)
+            || actors::in_combat(guard)
+            || actors::in_combat(player)
+            || self.last_enemy.is_some()
+        {
+            return Err("Trade blocked during combat".into());
+        }
+        let distance = refs::distance(player, trader).map_err(message)?;
+        if !distance.is_finite() || distance > 450. {
+            return Err("Move closer to the trader".into());
+        }
+        if talk {
+            return dialogue_audio::open_dialogue(trader, ROOT).map_err(message);
+        }
+        if self.baseline.is_none() {
+            let n = inventory::count(trader, self.water);
+            if n >= self.original.into() {
+                self.baseline = Some(n);
+            }
+        }
+        rpg_economy::open_barter(trader).map_err(message)?;
+        self.traded = true;
+        Ok(())
     }
 
     fn reconcile(&mut self, w: &mut World) {
@@ -246,10 +293,58 @@ impl Stop {
 
     fn check(&mut self, t: &Templates, w: &mut World) -> Result<bool> {
         if let Some([trader, guard]) = self.live {
+            if let Some(talk) = self.request.take() {
+                self.feedback = match self.interact(talk) {
+                    Ok(()) if talk => "dialogue requested".into(),
+                    Ok(()) => "barter requested".into(),
+                    Err(e) => e,
+                };
+                log::write(log::Level::Info, &self.feedback);
+            }
             self.reconcile(w);
             let dist = refs::distance(refs::player(), trader).unwrap_or(f32::MAX);
             if !dist.is_finite() || dist > 8192. {
                 return Ok(false);
+            }
+            if let Some(enemy) = self.last_enemy {
+                self.defense_age = self.defense_age.saturating_add(1);
+                let gone = actors::is_dead(enemy)
+                    || refs::distance(trader, enemy).unwrap_or(f32::MAX) > 8192.;
+                // An accepted StartCombat can still leave an actor idle. Try a
+                // short directive, then let normal combat own target selection.
+                if !gone && self.defense_age == 2 {
+                    self.orders.release();
+                    for actor in [trader, guard] {
+                        if !actors::is_dead(actor) && !actors::in_combat(actor) {
+                            match ai_patrols::order_attack(actor, enemy) {
+                                Ok(h) => self.orders.0.push(h),
+                                Err(e) => log::write(log::Level::Warn, &e.message),
+                            }
+                        }
+                    }
+                    if !self.orders.0.is_empty() {
+                        self.feedback = format!("attack orders {}", self.orders.0.len());
+                    }
+                }
+                if gone || self.defense_age == 10 {
+                    self.orders.release();
+                }
+                if (gone || self.defense_age >= 10)
+                    && !actors::in_combat(trader)
+                    && !actors::in_combat(guard)
+                {
+                    self.last_enemy = None;
+                    if !actors::is_dead(trader) {
+                        self.orders.0.push(
+                            ai_patrols::order_guard(trader, self.pos, 128.).map_err(message)?,
+                        );
+                        if !actors::is_dead(guard) {
+                            self.orders.0.push(
+                                ai_patrols::order_follow(guard, trader, 112.).map_err(message)?,
+                            );
+                        }
+                    }
+                }
             }
             if actors::in_combat(trader) || actors::in_combat(guard) {
                 return Ok(true);
@@ -310,7 +405,13 @@ impl Roadside {
     pub fn status(&self) -> String {
         if let Some(s) = &self.stop {
             return if let Some([a, b]) = s.live {
-                format!("stop {} | trader {a:08X} escort {b:08X}", s.id)
+                format!(
+                    "stop {} | trader {a:08X} escort {b:08X} | {} | fighting {}/{}",
+                    s.id,
+                    s.feedback,
+                    actors::in_combat(a),
+                    actors::in_combat(b)
+                )
             } else {
                 format!("locating party {}", s.id)
             };
@@ -344,6 +445,7 @@ impl Roadside {
 
     pub fn reset(&mut self) {
         if let Some(mut s) = self.stop.take() {
+            s.orders.release();
             s.owned.release();
         }
         self.forms.release();
@@ -354,6 +456,72 @@ impl Roadside {
         if let Some(s) = &mut self.stop {
             s.reconcile(w);
         }
+    }
+
+    pub fn request_trade(&mut self, target: Option<u32>, talk: bool) -> String {
+        let Some(s) = self.stop.as_mut() else {
+            return self.status();
+        };
+        let Some([trader, _]) = s.live else {
+            return "Waiting for actors".into();
+        };
+        if target.is_some() && target != Some(trader) && target != s.trader_alias {
+            return "Wrong actor".into();
+        }
+        s.request = Some(talk);
+        s.feedback = "interaction queued".into();
+        s.feedback.clone()
+    }
+
+    // Passive follow/guard directives can occupy the NPC's AI while it is being hit.
+    // Retire them before handing a specific aggressor to native combat.
+    pub fn defend(&mut self, target: u32, attacker: Option<u32>) {
+        let Some(s) = &mut self.stop else { return };
+        let Some(pair) = s.live else { return };
+        let member =
+            |id| pair.contains(&id) || Some(id) == s.trader_alias || Some(id) == s.guard_alias;
+        let Some(enemy) = attacker else { return };
+        if !member(target)
+            || member(enemy)
+            || enemy == 0
+            || s.last_enemy == Some(enemy)
+            || actors::is_dead(enemy)
+        {
+            return;
+        }
+        if enemy != refs::player()
+            && !matches!(
+                refs::base(enemy).and_then(forms::form_type).as_deref(),
+                Ok("NPC_" | "CREA")
+            )
+        {
+            return;
+        }
+        s.request = None;
+        s.orders.release();
+        let mut accepted = 0;
+        for actor in pair {
+            if actors::is_dead(actor) || refs::is_disabled(actor) {
+                continue;
+            }
+            if let Err(e) = actors::start_combat(actor, enemy) {
+                log::write(log::Level::Warn, &e.message);
+                match ai_patrols::order_attack(actor, enemy) {
+                    Ok(order) => s.orders.0.push(order),
+                    Err(e) => {
+                        log::write(log::Level::Warn, &e.message);
+                        continue;
+                    }
+                }
+            }
+            accepted += 1;
+        }
+        if accepted > 0 {
+            s.last_enemy = Some(enemy);
+            s.defense_age = 0;
+        }
+        s.feedback = format!("hit by {enemy:08X}, combat requests {accepted}");
+        log::write(log::Level::Info, &s.feedback);
     }
 
     pub fn dialogue(&mut self, world: Option<&World>, e: DialogueChoiceEvent) -> DialogueResponse {
@@ -380,22 +548,7 @@ impl Roadside {
         }
         match e.choice_id.as_str() {
             "trade" => {
-                if s.baseline.is_none() {
-                    let n = inventory::count(trader, s.water);
-                    if n < s.original.into() {
-                        reply.text = "Give me a moment to unpack.".into();
-                        reply.next_node_id = ROOT.into();
-                        reply.close = false;
-                        reply.choices = choices();
-                        return reply;
-                    }
-                    s.baseline = Some(n);
-                }
-                if let Err(err) = rpg_economy::open_barter(trader) {
-                    log::write(log::Level::Warn, &err.message);
-                } else {
-                    s.traded = true;
-                }
+                self.request_trade(Some(e.npc), false);
             }
             "road" => {
                 let p = w.parties[s.id];
@@ -426,6 +579,7 @@ impl Roadside {
 
     fn finish(&mut self, reason: &str) {
         if let Some(mut s) = self.stop.take() {
+            s.orders.release();
             s.owned.release();
         }
         self.request = None;
@@ -547,6 +701,12 @@ impl Roadside {
             pos: points[0],
             owned: Resources::default(),
             trader_alias: None,
+            guard_alias: None,
+            request: None,
+            last_enemy: None,
+            defense_age: 0,
+            feedback: "ready".into(),
+            orders: Resources::default(),
             live: None,
             attempts: 0,
             water: t.water,

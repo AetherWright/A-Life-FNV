@@ -43,6 +43,8 @@ def update(handle, pos, route, speed, payload):
 
 
 def script(name, params, result):
+    if name in ("ALife_Trade","ALife_Talk"):
+        return 11 if name == "ALife_Trade" else 12
     if name == "ALife_Meet":
         assert len(params) == 1 and params[0].kind == "int"
         return 9
@@ -65,7 +67,7 @@ calls = {
     "unregister-sim-agent": lambda h: agents.__delitem__(h.token),
     "update-sim-agent": update,
     "list-sim-agents": lambda: list(agents.values()),
-    "subscribe": lambda f: subscriptions.add(f.kind),
+    "subscribe": lambda f: subscriptions.add(f if isinstance(f, str) else f.kind),
     "subscribe-v03": subscriptions.add,
     "register": script,
     "write": print,
@@ -192,14 +194,51 @@ tick(3)
 assert len(agents) == 11 and len(road.actors) == 2 and not road.trader
 road.visible = True
 tick()
-assert road.trader and len(road.resources) == 9
+assert road.trader and len(road.resources) == 10
 assert "Primm" in talk(road.trader, "road").text
 assert talk(12, "trade").close and not road.opened
 # NVForever activate.rs passes the alias even when the root matched a real actor.
-assert talk(road.aliases[road.trader], "trade").close and road.opened == [road.trader]
+assert "custom-activate" in subscriptions
+def activate(target):
+    invoke("on-event-v02", Variant("custom-activate",record(target=target,actor=20)))
+
+activate(12)
+tick()
+assert not road.opened
+activate(road.aliases[road.trader])
+tick()
+assert road.opened == [road.trader]
+assert "barter requested" in invoke("call-function",7,[],ctx).payload
+invoke("call-function",12,[],ctx)
+tick()
+assert road.talked == [road.trader]
+assert talk(road.aliases[road.trader], "trade").close
+tick()
+invoke("call-function",11,[],ctx)
+tick()
+assert road.opened == [road.trader]*3
+road.opened.clear()
 road.stock[0x151A3] -= 2
 event("before-save")
 assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 4
+def hit(target, attacker):
+    event("hit",record(target=target,attacker=attacker,weapon=None,projectile=None,
+                       damage=3.,body_part=None,critical=False,sneak=False))
+guard = next(a for a in road.actors if a!=road.trader)
+hit(12,20)
+hit(road.trader,guard)
+hit(road.trader,None)
+assert not road.fights
+hit(road.aliases[road.trader],20)
+hit(guard,20)
+assert road.fights == [(road.trader,20),(guard,20)]
+activate(road.trader)
+tick()
+assert not road.opened
+tick()
+assert "attack orders 2" in invoke("call-function",7,[],ctx).payload
+tick(8)
+assert len(road.resources)==10
 road.nearby = False
 road.combat.add(road.trader)
 tick()
@@ -234,7 +273,10 @@ for failure in ("guard", "dialogue", "timeout", None):
         assert not json.loads(saved["mojave"])["visited"][0]
     else:
         assert len(road.actors) == 2
+        guard = next(a for a in road.actors if a!=road.trader)
         road.dead.add(road.trader)
+        event("death",record(actor=road.trader,killer=20))
+        assert road.fights[-1]==(guard,20) and len(road.fights)==3
         tick()
         assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 0
         invoke("call-function", 10, [], ctx)
@@ -261,8 +303,8 @@ for cycle in range(100):
     agent = next(a for a in agents.values() if getattr(a, "agent-key") == f"mojave-{party:02}")
     agent.state = "materialized-online"
     tick(2)
-    assert len(road.actors) == 2 and len(road.resources) == 9
-    assert talk(old_trader, "trade").close and len(road.opened) == 1
+    assert len(road.actors) == 2 and len(road.resources) == 10
+    assert talk(old_trader, "trade").close and not road.opened
     invoke("call-function", 10, [], ctx)
     tick()
     assert len(agents) == 12 and len(road.resources) == 3

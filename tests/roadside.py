@@ -23,6 +23,8 @@ class Road:
         self.combat = set()
         self.stock = {}
         self.opened = []
+        self.talked = []
+        self.fights = []
         self.fail = None
         self.trader = None
 
@@ -98,6 +100,10 @@ class Road:
             "spawn-world-ref": self.spawn,
             "order-guard": self.order,
             "order-follow": self.order,
+            "order-attack": self.order,
+            "start-combat": lambda actor, target: self.fights.append((actor,target)),
+            "open-dialogue": lambda trader, node: self.talked.append(trader),
+            "register-activator-prompt": lambda *args: Variant("ok",self.resource("activator-prompt")),
             "register-vendor": self.vendor,
             "register-dialogue-root": self.dialogue,
             "release-handle": self.release,

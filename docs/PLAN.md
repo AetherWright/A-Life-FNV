@@ -46,6 +46,10 @@ The [roadside adapter](../src/guest/roadside.rs) implements part of step 2 below
 
 Eight native tests include a one-year strategic soak and old-save migration. The Wasmtime harness tests both ID types, a vanilla bystander, deferred spawning, partial cleanup, missing actors, combat, a death, invalid saves, water purchases and 100 consecutive meetings with no accumulating test handles. The fake host supplies known forms, terrain and inventory. It cannot establish that a particular game installation loads those bases or that barter and AI are functional in play. Follow the [live test](../README.md#test-a-roadside-stop) before extending the encounter radius or allowing multiple simultaneous stops.
 
+## 0.2.1 interaction and defense
+
+The player saw equipment on both actors but no conversation or defense. Normal activation now uses a custom Trade prompt and the owner-scoped CustomActivate callback to queue native barter. A proximity-checked console command bypasses activation. Dialogue remains separately accessible. Hit and death callbacks match both actor aliases and live IDs. Ignore missing sources and attacks from within the pair. Release passive orders and call StartCombat on surviving members against the source. Use a bounded attack order for idle actors and report engine combat flags. This requires game.write. The Wasm smoke test checks both paths, including stale IDs, friendly hits, duplicate attacks and a killing blow. Live validation remains open.
+
 ## Implementation sequence
 
 ### 1. Make one road believable

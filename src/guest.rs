@@ -4,7 +4,9 @@ use super::*;
 use nvforever_codemod::{
     events, export_codemod_v03, game_time, log, script, storage,
     types::Vec3,
-    v02::{spatial_query, DialogueChoiceEvent, DialogueResponse},
+    v02::{
+        events_v02, spatial_query, DialogueChoiceEvent, DialogueResponse, EventKindV02, EventV02,
+    },
     v03::{events_v03, world_sim, CodeModV03, EventKindV03, EventV03, SimAgentKind, SimAgentSpec},
     CallCtx, Event, Value,
 };
@@ -26,6 +28,8 @@ struct Session {
 
 thread_local! {
     static MEET_ID: Cell<u32> = const { Cell::new(0) };
+    static TRADE_ID: Cell<u32> = const { Cell::new(0) };
+    static TALK_ID: Cell<u32> = const { Cell::new(0) };
     static END_ID: Cell<u32> = const { Cell::new(0) };
     static TRACK_ID: Cell<u32> = const { Cell::new(0) };
     static SESSION: RefCell<Session> = RefCell::default();
@@ -34,7 +38,7 @@ thread_local! {
 impl CodeModV03 for Mojave {
     fn init() -> Result<(), String> {
         use events::Kind::*;
-        for kind in [GameLoaded, NewGame, BeforeSave, Tick] {
+        for kind in [GameLoaded, NewGame, BeforeSave, Tick, Hit, Death] {
             events::subscribe(events::Filter {
                 kind,
                 subject: None,
@@ -42,6 +46,13 @@ impl CodeModV03 for Mojave {
             })
             .map_err(|e| e.message)?;
         }
+        events_v02::subscribe(EventKindV02::CustomActivate).map_err(|e| e.message)?;
+        TRADE_ID.set(
+            script::register("ALife_Trade", &[], script::ParamType::Text).map_err(|e| e.message)?,
+        );
+        TALK_ID.set(
+            script::register("ALife_Talk", &[], script::ParamType::Text).map_err(|e| e.message)?,
+        );
         events_v03::subscribe_v03(EventKindV03::SimAgentMaterialized);
         events_v03::subscribe_v03(EventKindV03::SimAgentDematerialized);
         script::register("ALife_Status", &[], script::ParamType::Text).map_err(|e| e.message)?;
@@ -84,9 +95,21 @@ impl CodeModV03 for Mojave {
                 }
                 s.save();
             }
+            Event::Hit(h) => s.road.defend(h.target, h.attacker),
+            Event::Death(d) => s.road.defend(d.actor, d.killer),
             Event::Tick(dt) => s.tick(dt),
             _ => (),
         });
+    }
+
+    fn on_event_v02(event: EventV02) {
+        if let EventV02::CustomActivate(e) = event {
+            if e.actor == nvforever_codemod::refs::player() {
+                SESSION.with_borrow_mut(|s| {
+                    s.road.request_trade(Some(e.target), false);
+                });
+            }
+        }
     }
 
     fn on_event_v03(event: EventV03) {
@@ -106,6 +129,11 @@ impl CodeModV03 for Mojave {
     }
 
     fn call_function(id: u32, args: &[Value], _: &CallCtx) -> Result<Value, String> {
+        if id == TRADE_ID.get() || id == TALK_ID.get() {
+            return Ok(Value::Text(SESSION.with_borrow_mut(|s| {
+                s.road.request_trade(None, id == TALK_ID.get())
+            })));
+        }
         if id == MEET_ID.get() {
             let index = args.first().and_then(Value::as_int).unwrap_or(-1) as usize;
             return SESSION.with_borrow_mut(|s| {
