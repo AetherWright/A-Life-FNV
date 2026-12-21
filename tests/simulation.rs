@@ -1,0 +1,122 @@
+use alife_fnv::{
+    map::{center, ROADS, TOWNS},
+    Role, World, MAX_STEPS, STEPS_PER_DAY,
+};
+
+#[test]
+fn loading_during_catch_up_matches_uninterrupted_play() {
+    let mut direct = World::new(0);
+    let mut skipped = direct.clone();
+    let end = 7 * STEPS_PER_DAY;
+    for t in 1..=end {
+        assert_eq!(direct.advance(t), 0);
+    }
+    assert_eq!(skipped.advance(end), end - MAX_STEPS);
+    let mut restored = World::restore(&skipped.snapshot()).unwrap();
+    while restored.advance(end) > 0 {}
+    assert_eq!(direct, restored);
+    assert_eq!(restored.stats().delivered, 951);
+    assert_eq!(restored.stats().stolen, 222);
+    assert_eq!(restored.stats().repelled, 133);
+}
+
+#[test]
+fn paused_and_earlier_clocks_do_not_replay() {
+    let mut w = World::new(10000);
+    let before = w.clone();
+    w.advance(10000);
+    w.advance(12);
+    assert_eq!(w, before);
+}
+
+#[test]
+fn patrol_turns_raiders_back_and_an_unguarded_caravan_loses_cargo() {
+    let mut w = World::new(0);
+    w.advance(5);
+    let before = w.parties()[10].endpoints();
+    assert_eq!(w.stats().repelled, 1);
+    assert_eq!(before, (2, 3));
+    assert_eq!(w.parties()[2].cargo(), 6);
+    w.advance(6);
+    assert_eq!(w.parties()[0].cargo(), 3);
+    assert_eq!(w.stats().stolen, 3);
+    assert!(w.risk()[0] > w.risk()[2]);
+    w.advance(7);
+    assert_eq!(w.stats().stolen, 3);
+}
+
+#[test]
+fn positions_follow_both_directions_and_wait_at_arrival() {
+    let mut w = World::new(0);
+    assert_eq!(w.parties()[0].position(0.), center(0));
+    assert_eq!(w.parties()[9].position(0.), center(1));
+    w.advance(6);
+    assert_eq!(w.parties()[0].position(0.), w.parties()[9].position(0.));
+    w.advance(12);
+    assert_eq!(w.parties()[0].position(0.9), center(1));
+    let remaining = w.stock()[1];
+    w.advance(13);
+    assert_eq!(w.stock()[1], remaining);
+    assert_eq!(w.parties()[0].cargo(), 0);
+    assert_eq!(w.parties()[0].position(0.), center(1));
+}
+
+#[test]
+fn broken_snapshots_fail_closed() {
+    let data = World::new(0).snapshot();
+    let mut parsed: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert!(World::restore(&data[..data.len() - 1]).is_none());
+    assert!(World::restore(&[0; 8193]).is_none());
+    for (path, v) in [
+        ("/parties/0/road", 10),
+        ("/parties/0/progress", 99),
+        ("/parties/6/cargo", 1),
+        ("/stock/2", 41),
+        ("/risk/1", 11),
+        ("/version", 2),
+    ] {
+        let slot = parsed.pointer_mut(path).unwrap();
+        let old = slot.take();
+        *slot = v.into();
+        assert!(
+            World::restore(&serde_json::to_vec(&parsed).unwrap()).is_none(),
+            "{path}"
+        );
+        *parsed.pointer_mut(path).unwrap() = old;
+    }
+}
+
+#[test]
+fn year_long_soak_has_bounded_state_and_serves_every_town() {
+    let mut w = World::new(0);
+    let mut served = [false; TOWNS.len()];
+    let mut visited = [false; ROADS.len()];
+    for t in 1..=365 * STEPS_PER_DAY {
+        let delivered = w.stats().delivered;
+        let before = w.clone();
+        w.advance(t);
+        for (p, prev) in w.parties().iter().zip(before.parties()) {
+            let (a, b) = p.endpoints();
+            let index = ROADS
+                .iter()
+                .position(|&(x, y, _)| (a, b) == (x, y) || (a, b) == (y, x))
+                .unwrap();
+            visited[index] = true;
+            assert!(p.position(0.5).iter().all(|v| v.is_finite()));
+            if p.role() == Role::Caravan
+                && prev.cargo() > p.cargo()
+                && w.stats().delivered > delivered
+                && p.position(0.) == center(b)
+            {
+                served[b] = true;
+            }
+        }
+        if t % STEPS_PER_DAY == 0 {
+            let bytes = w.snapshot();
+            assert!(bytes.len() < 2048);
+            assert_eq!(World::restore(&bytes).as_ref(), Some(&w));
+        }
+    }
+    assert!(served.into_iter().all(|x| x), "{served:?}");
+    assert!(visited.into_iter().all(|x| x));
+}

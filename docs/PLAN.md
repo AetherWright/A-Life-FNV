@@ -1,0 +1,76 @@
+# From simulated roads to a living Mojave
+
+The goal is for a caravan the player meets near Primm to have a history. It came from a real supplier, may already have lost cargo on the road, and can leave a town short of goods if it never arrives. The first build proves that history can advance without loading the towns. The next major test is whether one encounter can cross the boundary into live actor AI and back exactly once.
+
+## What NVForever exposes
+
+Research target is [NVForever v0.10.1](https://github.com/LootJunkieAzza/NVForever/tree/9380034384a0e8ba3191b77e655a24ff7ac1f167). Rust builds a WASI Preview 2 component. We use API 0.3 because it includes world simulation and the earlier gameplay interfaces. Recheck against each release as these interfaces are still evolving.
+
+| Capability | Evidence in the pinned release | Design consequence |
+| --- | --- | --- |
+| Component ABI and callbacks | [Rust guide](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/docs/codemods/rust-sdk.md), [Rust world-sim fixture](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p8/src/lib.rs) | Export `CodeModV03`, register scripts in init and subscribe to gameplay and streaming events. |
+| Agent budgets | [Validation and quotas](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-codemod/src/phase3h.rs) | 64 per mod, 256 globally, 32 waypoints per route, 2,048 payload bytes, speed 0–2,000 and at least 128 units between streaming radii. Keep durable population independent of those slots. |
+| Travel | [Simulation bridge](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p3h.rs#L238-L356) | Movement uses frame delta, follows straight lines, cycles waypoints and checks exterior world and 3D distance. World ID zero matches any exterior. Bind to WastelandNV explicitly. |
+| Materialization | [Renderer](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvforever/src/codemod_world_sim.rs#L65-L345), [Luau demonstration](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/examples/codemods/mojave-alife-caravan/main.luau) | The renderer constructs meshes. The bridge initializes the optional materialized reference to None. Passing an actor form does not establish a usable NPC in this path. |
+| Clock, saves and observations | [Gameplay WIT](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/schemas/codemod/wit/world.wit), [calendar](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-sim/src/clock.rs#L195) | GameDaysPassed already includes fractional days. Use one clock. Save logical state under a mod-owned key, never engine handles. |
+| Geography | [Observed town cells](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/tools/stress/stress/tour.py#L129-L142), [spatial bridge](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p2b.rs#L3058) | Cell centers are anchors only. Terrain sampling can fail and a nav query can return an empty path. |
+| Actor creation and orders | [Content and AI WIT](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/schemas/codemod/wit-v02/world.wit#L808-L912), [engine spawn path](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p2c.rs#L1735-L1760) | A separate owned reference can be created with an explicit cell. Creation is deferred. Verify alias mapping and cleanup before depending on combat events. |
+
+## Implemented in 0.1.0
+
+The authoritative model lives in Rust. The Wasm adapter supplies the clock, storage and visual agents. Native tests use the same model. If all global slots are taken, the strategic model continues and retries missing agents after ten seconds of gameplay ticks.
+
+- **Map.** Goodsprings, Primm, Mojave Outpost, Nipton, Novac, McCarran Gate, Nellis Approach and Jacobstown. Ten undirected links carry travel times, risk and recent traffic. The shortcuts are hypothetical and do not indicate safe passage through restricted areas.
+- **Time.** At most twelve ten-minute steps per callback. Waiting one day takes twelve catch-up callbacks. No discarded elapsed time. Earlier clock values cannot run history backwards. A save load explicitly replaces history. Menus suspend strategic processing.
+- **Decisions.** A caravan takes up to six surplus units above a town's reserve of sixteen. Empty parties seek stock, loaded ones seek demand. They avoid risk and congestion. Patrols prioritize danger and raiders prefer busy links. Parties penalize immediate reversals and duplicate assignments. Ties follow table order. Hourly supply, consumption, risk decay and traffic decay are tuning assumptions.
+- **Encounters.** Near each other on the same link, a patrol forces a raider to reverse. Otherwise it can take up to three cargo units and increase risk. A six-step cooldown limits repeat attacks. There are no deaths, reinforcements, player interventions or persistent stolen-goods inventories yet.
+- **Display.** The guest periodically corrects positions from strategic time. Each engine agent has one waypoint for interpolation so the host cannot cycle a convoy back to its origin. Streaming radii are 4,096 and 5,120 units. Missing terrain uses an approximate height of 8,370. Runtime visibility can be wrong near cliffs or unloaded terrain.
+- **Persistence.** Save v1 uses fixed party slots and table indices. Reordering roads, towns or party roles requires migration. The guest validates bounds before use, preserves unknown data and pauses on unsupported state. It checkpoints after advancing to the current clock and before saves. No file access is needed.
+
+The manifest requests `events` for lifecycle and stream notifications, `game.read` for terrain, `world.sim` for agents, `save` for storage and `script.functions` for the two console queries. The test build has no authority to issue actor orders or edit NPCs.
+
+## Implementation sequence
+
+### 1. Make one road believable
+
+Start with Goodsprings–Primm. Record walkable junctions, gate approaches and heights with an opt-in survey tool and the player's local game data. Keep authored coordinates separate from game files. Validate short segments with `spatial_query::find_navmesh_path` when available. Treat an empty path as unknown. Hold the visual at the last valid point or keep the party virtual. Split long legs into windows within the waypoint limit. Compute movement by arc length along each leg.
+
+Accept after walking the route both ways, leaving it during travel, returning by fast travel and testing a changed navmesh. No clipping through buildings, duplicated parties or teleports back to a previous junction.
+
+### 2. Transfer one party to actual actors
+
+Use an opt-in test build with `content.define` and `ai.control`. Build a whitelist of generic, non-quest bases resolved by plugin and local ID, or define owned NPCs. Never take control of a placed quest actor, companion, named merchant or vanilla patrol. Start with one guard and one trader.
+
+1. On approach, validate world, attached cell, terrain and short local path. Allocate a generation number for this party. Suspend abstract theft and delivery for it.
+2. Retire its proxy, then call `content::spawn_world_ref` per member with an explicit cell. Store returned aliases and ownership handles in session memory. Creation may finish later or fail. Verify that reads, death notifications and patrol orders refer to the same actors. A failed partial spawn must release every acquired handle.
+3. Use `ai_patrols::order_patrol` or `order_move_to` for short segments and `order_follow` for escorts. Let the engine handle combat. Validate any event against the party generation and owned member ID. Keep combatants live while engaged.
+4. On exit, reconcile casualties, looting and cargo once. Clear orders, release owned handles through `mod_scope`, then resume the abstract journey at the nearest valid route point. Serialize only logical member IDs and outcomes. A load must invalidate pending callbacks and reconstruct once.
+
+A general encounter spawner is a poor fit for named parties. The [engine loop](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p2c.rs#L1873-L1921) creates replacements in the player's cell and does not return a member list to the caller. If spawned aliases cannot be correlated with actual death and inventory events, document the missing bridge and propose a small upstream change before enabling persistent casualties.
+
+Accept after 100 crossings, a save during combat, a load after one death, an interrupted spawn and a mod disable. Require one representation per party, zero leaked references and no duplicate cargo or rewards.
+
+### 3. Scale beyond engine slots
+
+Give towns, links and parties stable IDs before adding more routes. Maintain a due-event queue for remote departures and arrivals, bucket encounters by road and compare swept intervals. Use a deterministic tie-break and keep a bounded work queue for long sleeps. Start with 256 abstract groups, promote at most 24 nearby or relevant groups and cap live encounters separately. Reserve headroom for other mods. Measure before raising either budget.
+
+Profile in F8 DevTools under sustained travel, fast travel and contested slot limits. Compare with the mod disabled. Track callback cost, queue age, save size, active handles, duplicate sightings and time to settle after one week skipped. A proposed initial target is below 1 ms at the 95th percentile on the test machine during ordinary travel. This is unmeasured.
+
+### 4. Make the Courier matter
+
+Add supply categories, faction-controlled depots, finite reinforcements, wounded survivors and reports that travel with witnesses. Start with a testable consequence. Save the Primm caravan and a later patrol can resupply. Lose it and the patrol diverts to the Outpost, leaving another road exposed. Show the cause through a dated caravan ledger before connecting prices, vendor stock or dialogue. Keep all changes in owned content first. Add opt-in quest and reputation gates only after testing alternate endings and load orders. Co-op requires one authoritative simulation and explicit state replication.
+
+## In-game acceptance tests
+
+These checks require NVForever and a local Fallout installation. They have not been run in the development environment.
+
+| Scenario | What to check |
+| --- | --- |
+| Fresh exterior start | Run both console functions. Verify a nearby proxy appears when approaching its coordinates. Inspect stream messages in the log. |
+| Interior and DLC travel | The Mojave simulation advances but its visuals stay out of other worlds and interiors. |
+| Wait, sleep, fast travel | No intermediate parade of catch-up positions. Counters advance and the next departure uses the new road conditions. |
+| Save A, advance, save B, reload A | Earlier stocks and deliveries return. No extra registrations or contamination between saves. |
+| Occupied global slots | Fewer visuals, continued deliveries, then recovery when slots free up. |
+| Reload and disable | Check the registry for stale handles, duplicate script functions and orphan meshes. |
+
+The automated tests exercise native simulation and Wasm callbacks with synthetic imports. They do not exercise the live renderer, actual pathfinding, game save serialization or NPC creation.

@@ -1,0 +1,22 @@
+[package]
+name = "alife-fnv"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+nvforever-codemod = { git = "https://github.com/LootJunkieAzza/NVForever.git", rev = "9380034384a0e8ba3191b77e655a24ff7ac1f167" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
