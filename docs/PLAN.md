@@ -1,6 +1,6 @@
 # From simulated roads to a living Mojave
 
-The goal is for a caravan the player meets near Primm to have a history. It came from a real supplier, may already have lost cargo on the road, and can leave a town short of goods if it never arrives. The first build proves that history can advance without loading the towns. The next major test is whether one encounter can cross the boundary into live actor AI and back exactly once.
+The goal is for a caravan the player meets near Primm to have a history. It came from a real supplier, may already have lost cargo on the road, and can leave a town short of goods if it never arrives. The first build proved that history can advance without loading the towns. The 0.2.0 pilot tests the transition from a wagon to an interactive roadside stop and back.
 
 ## What NVForever exposes
 
@@ -16,7 +16,7 @@ Research target is [NVForever v0.10.1](https://github.com/LootJunkieAzza/NVForev
 | Geography | [Observed town cells](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/tools/stress/stress/tour.py#L129-L142), [spatial bridge](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p2b.rs#L3058) | Cell centers are anchors only. Terrain sampling can fail and a nav query can return an empty path. |
 | Actor creation and orders | [Content and AI WIT](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/schemas/codemod/wit-v02/world.wit#L808-L912), [engine spawn path](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p2c.rs#L1735-L1760) | A separate owned reference can be created with an explicit cell. Creation is deferred. Verify alias mapping and cleanup before depending on combat events. |
 
-## Implemented in 0.1.0
+## Original strategic model in 0.1.0
 
 The authoritative model lives in Rust. The Wasm adapter supplies the clock, storage and visual agents. Native tests use the same model. If all global slots are taken, the strategic model continues and retries missing agents after ten seconds of gameplay ticks.
 
@@ -27,7 +27,24 @@ The authoritative model lives in Rust. The Wasm adapter supplies the clock, stor
 - **Display.** The guest periodically corrects positions from strategic time. Each engine agent has one waypoint for interpolation so the host cannot cycle a convoy back to its origin. Streaming radii are 4,096 and 5,120 units. Missing terrain uses an approximate height of 8,370. Runtime visibility can be wrong near cliffs or unloaded terrain.
 - **Persistence.** Save v1 uses fixed party slots and table indices. Reordering roads, towns or party roles requires migration. The guest validates bounds before use, preserves unknown data and pauses on unsupported state. It checkpoints after advancing to the current clock and before saves. No file access is needed.
 
-The manifest requests `events` for lifecycle and stream notifications, `game.read` for terrain, `world.sim` for agents, `save` for storage and `script.functions` for the two console queries. The test build has no authority to issue actor orders or edit NPCs.
+The original manifest requests `events` for lifecycle and stream notifications, `game.read` for terrain, `world.sim` for agents, `save` for storage and `script.functions` for the two console queries. The original build has no authority to issue actor orders or edit NPCs.
+
+## Roadside pilot in 0.2.0
+
+The [roadside adapter](../src/guest/roadside.rs) implements part of step 2 below. It keeps long-distance travel abstract and attempts a local stop when a wagon comes within 1,400 units. It checks the engine's exterior world and materialization state, the player's cell grid, local terrain and elevation changes. A test request stages a stationary wagon near the player and waits for the same world check. This release does not validate the full path or nearby obstacles.
+
+### Ownership and actor identity
+
+- The [community NPC list](https://steamcommunity.com/sharedfiles/filedetails/?id=2927663703) gives the traveling merchant base as `0015C4DA` and Crimson Caravan guard as `000ED4D1`. Resolve these IDs from FalloutNV.esm and require NPC_ at runtime. Use a private faction and two owned template clones. Vanilla placed NPCs and their orders stay untouched. Check the inherited outfits and weapons in-game.
+- [NVForever's vendor code](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p2c1.rs#L1348-L1426) writes service flags on the base. Those flags should apply only to the cloned trader. The vendor gets a water target equal to cargo, one to three stimpaks and 150–300 caps, with timed restocking off. These are top-ups. Existing template inventory can exceed the targets.
+- World creation returns aliases. Wait up to twelve update attempts for exactly one loaded actor per owned base in the requested cell. Use live references for reads and orders. [Activation](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/activate.rs#L1386-L1425) can send the alias to the dialogue callback. Only those two IDs for the current trader can open its barter menu.
+- On partial setup failure, release the acquired resources in reverse order. On success, mark that leg used. Departure at the next hub clears the marker. A temporary stop protects only that caravan from off-screen movement and losses. All other groups continue.
+- The previous save schema gains an optional visited array with a false default. Persist shipment losses and the used-stop marker, never actor IDs or handle tokens. Trade reconciliation uses the lowest observed trader water count relative to the starting inventory after barter opens. This is an estimate, not an engine receipt. Selling back goods never creates new strategic stock.
+- The pair retires beyond 3,000 units, subject to a combat hold out to 8,192, on a multi-step time jump, or on explicit dismissal. A reload resumes abstract travel. No live shop inventory, corpse or guard injuries are reconstructed.
+
+### Verification and live questions
+
+Eight native tests include a one-year strategic soak and old-save migration. The Wasmtime harness tests both ID types, a vanilla bystander, deferred spawning, partial cleanup, missing actors, combat, a death, invalid saves, water purchases and 100 consecutive meetings with no accumulating test handles. The fake host supplies known forms, terrain and inventory. It cannot establish that a particular game installation loads those bases or that barter and AI are functional in play. Follow the [live test](../README.md#test-a-roadside-stop) before extending the encounter radius or allowing multiple simultaneous stops.
 
 ## Implementation sequence
 
@@ -39,7 +56,7 @@ Accept after walking the route both ways, leaving it during travel, returning by
 
 ### 2. Transfer one party to actual actors
 
-Use an opt-in test build with `content.define` and `ai.control`. Build a whitelist of generic, non-quest bases resolved by plugin and local ID, or define owned NPCs. Never take control of a placed quest actor, companion, named merchant or vanilla patrol. Start with one guard and one trader.
+The pilot uses `content.define` and `ai.control`. Keep an allowlist of generic, non-quest bases resolved by plugin and local ID. Never take control of a placed quest actor, companion, named merchant or vanilla patrol. Start with one guard and one trader.
 
 1. On approach, validate world, attached cell, terrain and short local path. Allocate a generation number for this party. Suspend abstract theft and delivery for it.
 2. Retire its proxy, then call `content::spawn_world_ref` per member with an explicit cell. Store returned aliases and ownership handles in session memory. Creation may finish later or fail. Verify that reads, death notifications and patrol orders refer to the same actors. A failed partial spawn must release every acquired handle.
@@ -62,11 +79,11 @@ Add supply categories, faction-controlled depots, finite reinforcements, wounded
 
 ## In-game acceptance tests
 
-These checks require NVForever and a local Fallout installation. They have not been run in the development environment.
+The 0.1.0 build was reported working by the player. The detailed checks below and the 0.2.0 encounter test still need a live installation.
 
 | Scenario | What to check |
 | --- | --- |
-| Fresh exterior start | Run both console functions. Verify a nearby proxy appears when approaching its coordinates. Inspect stream messages in the log. |
+| Fresh exterior start | Run the status and tracking commands. Verify a nearby proxy appears when approaching its coordinates. Inspect stream messages in the log. |
 | Interior and DLC travel | The Mojave simulation advances but its visuals stay out of other worlds and interiors. |
 | Wait, sleep, fast travel | No intermediate parade of catch-up positions. Counters advance and the next departure uses the new road conditions. |
 | Save A, advance, save B, reload A | Earlier stocks and deliveries return. No extra registrations or contamination between saves. |

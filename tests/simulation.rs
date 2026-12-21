@@ -120,3 +120,32 @@ fn year_long_soak_has_bounded_state_and_serves_every_town() {
     assert!(served.into_iter().all(|x| x), "{served:?}");
     assert!(visited.into_iter().all(|x| x));
 }
+
+#[test]
+fn stop_holds_one_shipment_and_prevents_double_spending() {
+    let mut w = World::new(0);
+    assert!(!w.begin_stop(9));
+    assert!(w.begin_stop(0));
+    assert!(!w.begin_stop(0));
+    w.advance_with_stop(6, Some(0));
+    assert_eq!(w.parties()[0].cargo(), 6);
+    assert_eq!(w.parties()[0].position(0.), center(0));
+    assert_ne!(w.parties()[1].position(0.), center(2));
+    w.remaining_shipment(0, 4);
+    w.remaining_shipment(0, 6);
+    let mut restored = World::restore(&w.snapshot()).unwrap();
+    assert_eq!(restored.parties()[0].cargo(), 4);
+    assert!(!restored.can_stop(0));
+    restored.advance(18);
+    assert!(!restored.can_stop(0));
+    restored.advance(19);
+    assert!(restored.can_stop(0));
+}
+
+#[test]
+fn legacy_save_starts_with_unused_stops() {
+    let w = World::new(23);
+    let mut json = serde_json::to_value(&w).unwrap();
+    json.as_object_mut().unwrap().remove("visited");
+    assert_eq!(Some(w), World::restore(&serde_json::to_vec(&json).unwrap()));
+}

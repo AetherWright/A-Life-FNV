@@ -1,9 +1,10 @@
 //! NVForever 0.3 gameplay guest. All sim handles belong to this session only.
+mod roadside;
 use super::*;
 use nvforever_codemod::{
     events, export_codemod_v03, game_time, log, script, storage,
     types::Vec3,
-    v02::spatial_query,
+    v02::{spatial_query, DialogueChoiceEvent, DialogueResponse},
     v03::{events_v03, world_sim, CodeModV03, EventKindV03, EventV03, SimAgentKind, SimAgentSpec},
     CallCtx, Event, Value,
 };
@@ -20,9 +21,12 @@ struct Session {
     elapsed: f32,
     retry: f32,
     active: usize,
+    road: roadside::Roadside,
 }
 
 thread_local! {
+    static MEET_ID: Cell<u32> = const { Cell::new(0) };
+    static END_ID: Cell<u32> = const { Cell::new(0) };
     static TRACK_ID: Cell<u32> = const { Cell::new(0) };
     static SESSION: RefCell<Session> = RefCell::default();
 }
@@ -52,6 +56,21 @@ impl CodeModV03 for Mojave {
         )
         .map_err(|e| e.message)?;
         TRACK_ID.set(id);
+        MEET_ID.set(
+            script::register(
+                "ALife_Meet",
+                &[script::Param {
+                    name: "party".into(),
+                    kind: script::ParamType::Int,
+                    optional: false,
+                }],
+                script::ParamType::Text,
+            )
+            .map_err(|e| e.message)?,
+        );
+        END_ID.set(
+            script::register("ALife_End", &[], script::ParamType::Text).map_err(|e| e.message)?,
+        );
         Ok(())
     }
 
@@ -59,7 +78,12 @@ impl CodeModV03 for Mojave {
         SESSION.with_borrow_mut(|s| match event {
             Event::GameLoaded => s.reset(false),
             Event::NewGame => s.reset(true),
-            Event::BeforeSave => s.save(),
+            Event::BeforeSave => {
+                if let Some(w) = &mut s.world {
+                    s.road.reconcile(w);
+                }
+                s.save();
+            }
             Event::Tick(dt) => s.tick(dt),
             _ => (),
         });
@@ -77,7 +101,26 @@ impl CodeModV03 for Mojave {
         );
     }
 
+    fn on_dialogue_choice(event: DialogueChoiceEvent) -> DialogueResponse {
+        SESSION.with_borrow_mut(|s| s.road.dialogue(s.world.as_ref(), event))
+    }
+
     fn call_function(id: u32, args: &[Value], _: &CallCtx) -> Result<Value, String> {
+        if id == MEET_ID.get() {
+            let index = args.first().and_then(Value::as_int).unwrap_or(-1) as usize;
+            return SESSION.with_borrow_mut(|s| {
+                let Some(w) = &s.world else {
+                    return Ok(Value::Text(s.status()));
+                };
+                Ok(Value::Text(s.road.meet(index, w)))
+            });
+        }
+        if id == END_ID.get() {
+            SESSION.with_borrow_mut(|s| s.road.end());
+            return Ok(Value::Text(
+                "Closing encounter on next gameplay tick".into(),
+            ));
+        }
         if id == TRACK_ID.get() {
             let index = args
                 .first()
@@ -109,17 +152,19 @@ impl Session {
             .into();
         };
         format!(
-            "A-Life {}/{} agents | step {} | delivered {} | stolen {} | repelled {}",
+            "A-Life {}/{} proxies | step {} | delivered {} | stolen {} | repelled {} | {}",
             self.active,
             w.parties.len(),
             w.cursor,
             w.stats.delivered,
             w.stats.stolen,
-            w.stats.repelled
+            w.stats.repelled,
+            self.road.status()
         )
     }
 
     fn reset(&mut self, fresh: bool) {
+        self.road.reset();
         *self = Self::default();
         if fresh {
             if let Err(e) = storage::remove(KEY) {
@@ -168,7 +213,10 @@ impl Session {
         };
         let changed = now > w.cursor;
         // Skip intermediate catch-up hops after sleep or fast travel.
-        if w.advance(now) != 0 {
+        if now.saturating_sub(w.cursor) > 1 {
+            self.road.travel(w);
+        }
+        if w.advance_with_stop(now, self.road.id()) != 0 {
             return;
         }
         self.elapsed += dt.max(0.0);
@@ -180,9 +228,17 @@ impl Session {
         let fraction = (time - w.cursor as f64).clamp(0.0, 1.0) as f32;
         let scale = game_time::time_scale();
         let agents = world_sim::list_sim_agents();
+        let before = self
+            .road
+            .id()
+            .map(|i| (i, w.visited[i], w.parties[i].cargo));
+        self.road.tick(w, &agents);
         let mut active = 0;
         let mut error = None;
         for (id, p) in w.parties.iter().enumerate() {
+            if self.road.held(id) {
+                continue;
+            }
             let key = format!("mojave-{id:02}");
             let [x, y] = p.position(fraction);
             let z = spatial_query::sample_terrain_height(x, y)
@@ -240,7 +296,12 @@ impl Session {
             }
         }
         self.active = active;
-        if first || changed {
+        // Checkpoint stock and the once-per-leg marker when they change.
+        let after = self
+            .road
+            .id()
+            .map(|i| (i, w.visited[i], w.parties[i].cargo));
+        if first || changed || before != after {
             self.save();
         }
         if first {

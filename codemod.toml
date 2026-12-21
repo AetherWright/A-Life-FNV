@@ -1,11 +1,11 @@
 id = "alife-fnv"
 name = "A-Life FNV | Mojave roads"
-version = "0.1.0"
+version = "0.2.0"
 api = "0.3"
 runtime = "wasm"
 component = "mod.wasm"
 authors = ["AetherWright"]
 license = "All rights reserved"
-description = "Experimental off-screen caravan traffic, NCR patrols and raiding parties with persistent road conditions."
-permissions = ["events", "world.sim", "save", "game.read", "script.functions"]
+description = "Mojave caravans, roadside barter, armed escorts, patrols and raiders. Experimental live encounters."
+permissions = ["events", "world.sim", "save", "game.read", "script.functions", "content.define", "ai.control", "dialogue.write"]
 function-prefix = "ALife_"

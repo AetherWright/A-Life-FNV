@@ -88,6 +88,9 @@ pub struct World {
     traffic: [u8; ROADS.len()],
     parties: [Party; 12],
     stats: Stats,
+    // A single roadside stop per caravan leg. Older saves have none.
+    #[serde(default)]
+    visited: [bool; 6],
 }
 
 impl World {
@@ -114,6 +117,7 @@ impl World {
                 Party::new(Raider, 4, false, 0),
             ],
             stats: Stats::default(),
+            visited: [false; 6],
         }
     }
     pub fn cursor(&self) -> u64 {
@@ -161,15 +165,42 @@ impl World {
 
     /// A game-time jump leaves debt for subsequent calls, including across saves.
     pub fn advance(&mut self, target: u64) -> u64 {
+        self.advance_with_stop(target, None)
+    }
+
+    pub fn can_stop(&self, id: usize) -> bool {
+        self.visited.get(id) == Some(&false)
+            && self.parties[id].progress < ROADS[self.parties[id].road].2
+    }
+
+    pub fn begin_stop(&mut self, id: usize) -> bool {
+        if !self.can_stop(id) {
+            return false;
+        }
+        self.visited[id] = true;
+        true
+    }
+
+    /// The live shop can only consume its original shipment. Selling items
+    /// back cannot inflate either the shipment or the town's stock.
+    pub fn remaining_shipment(&mut self, id: usize, units: u8) {
+        if self.visited.get(id) == Some(&true) {
+            let p = &mut self.parties[id];
+            p.cargo = p.cargo.min(units);
+        }
+    }
+
+    pub fn advance_with_stop(&mut self, target: u64, stop: Option<usize>) -> u64 {
+        let stop = stop.filter(|&i| i < self.visited.len());
         let count = target.saturating_sub(self.cursor).min(MAX_STEPS);
         for _ in 0..count {
             self.cursor += 1;
-            self.step();
+            self.step(stop);
         }
         target.saturating_sub(self.cursor)
     }
 
-    fn step(&mut self) {
+    fn step(&mut self, stop: Option<usize>) {
         if self.cursor.is_multiple_of(6) {
             // Net hourly production at suppliers and consumption at customers.
             for (s, delta) in self.stock.iter_mut().zip([2, -1, 2, -1, -1, 3, -1, -1]) {
@@ -180,6 +211,9 @@ impl World {
             }
         }
         for id in 0..self.parties.len() {
+            if Some(id) == stop {
+                continue;
+            }
             let p = &mut self.parties[id];
             p.cooldown = p.cooldown.saturating_sub(1);
             if p.progress == ROADS[p.road].2 {
@@ -195,7 +229,7 @@ impl World {
                 self.stats.delivered = self.stats.delivered.saturating_add(amount.into());
             }
         }
-        self.encounters();
+        self.encounters(stop);
     }
 
     fn depart(&mut self, id: usize) {
@@ -243,6 +277,7 @@ impl World {
         p.progress = 0;
         match p.role {
             Role::Caravan => {
+                self.visited[id] = false;
                 let amount = available.min(LOAD - p.cargo);
                 self.stock[town] -= amount;
                 p.cargo += amount;
@@ -253,7 +288,7 @@ impl World {
         }
     }
 
-    fn encounters(&mut self) {
+    fn encounters(&mut self, stop: Option<usize>) {
         // Adjacent offsets include parties crossing between ticks on odd-length roads.
         for id in 0..self.parties.len() {
             let raider = self.parties[id];
@@ -273,7 +308,12 @@ impl World {
                 let p = &mut self.parties[id];
                 p.reverse = !p.reverse;
                 p.progress = ROADS[p.road].2 - p.progress;
-            } else if let Some(victim) = self.parties.iter_mut().find(|p| close(p) && p.cargo > 0) {
+            } else if let Some((_, victim)) = self
+                .parties
+                .iter_mut()
+                .enumerate()
+                .find(|(i, p)| Some(*i) != stop && close(p) && p.cargo > 0)
+            {
                 let taken = victim.cargo.min(3);
                 victim.cargo -= taken;
                 self.stats.stolen = self.stats.stolen.saturating_add(taken.into());

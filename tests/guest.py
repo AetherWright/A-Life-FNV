@@ -1,15 +1,12 @@
 """Run mod.wasm against a small Wasmtime host. No game files required."""
 import json
 from wasmtime import Config, Engine, Store, WasiConfig
-from wasmtime.component import Component, FuncType, Linker, Record, Variant
+from wasmtime.component import Component, FuncType, Linker, Variant
 
 
-def record(**fields):
-    result = Record()
-    vars(result).update({key.replace("_", "-"): val for key, val in fields.items()})
-    return result
+from roadside import Road, record
 
-
+road = Road()
 agents = {}
 saved = {}
 subscriptions = set()
@@ -40,10 +37,18 @@ def register(spec):
 def update(handle, pos, route, speed, payload):
     spec = agents[handle.token]
     assert 0 <= speed <= 2000
-    spec.pos, spec.route, spec.speed, spec.payload = pos, route, speed, payload
+    spec.pos, spec.route, spec.speed = pos, route, speed
+    if payload is not None:
+        spec.payload = payload
 
 
 def script(name, params, result):
+    if name == "ALife_Meet":
+        assert len(params) == 1 and params[0].kind == "int"
+        return 9
+    if name == "ALife_End":
+        assert not params
+        return 10
     if name == "ALife_Track":
         assert len(params) == 1 and params[0].kind == "int" and result == "text"
         return 8
@@ -67,7 +72,7 @@ calls = {
     "get": saved.get,
     "set": saved.__setitem__,
     "remove": remove,
-    "sample-terrain-height": lambda x, y: None,
+    **road.imports(),
     "time-scale": lambda: 30.0,
     "game-days-passed": lambda: days,
     "in-menu-mode": lambda: menu,
@@ -160,4 +165,108 @@ assert not agents and saved["mojave"] == b"future version"
 event("new-game")
 event("tick", 0.5)
 assert len(agents) == 12 and json.loads(saved["mojave"])["stats"]["stolen"] == 0
+
+def tick(count=1):
+    for _ in range(count):
+        event("tick", 0.5)
+
+
+def wagon():
+    return next(a for a in agents.values() if getattr(a, "agent-key") == "mojave-00")
+
+
+def talk(npc, option):
+    return invoke("on-dialogue-choice", record(
+        npc=npc, node_id="alife_stop", choice_id=option, check_passed=True))
+
+
+def meet():
+    return invoke("call-function", 9, [Variant("int", 0)], ctx).payload
+
+
+# Start a natural encounter, let the engine defer its actual spawn.
+road.terrain = 8370.
+wagon().state = "materialized-online"
+road.visible = False
+tick(3)
+assert len(agents) == 11 and len(road.actors) == 2 and not road.trader
+road.visible = True
+tick()
+assert road.trader and len(road.resources) == 9
+assert "Primm" in talk(road.trader, "road").text
+assert talk(12, "trade").close and not road.opened
+# NVForever activate.rs passes the alias even when the root matched a real actor.
+assert talk(road.aliases[road.trader], "trade").close and road.opened == [road.trader]
+road.stock[0x151A3] -= 2
+event("before-save")
+assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 4
+road.nearby = False
+road.combat.add(road.trader)
+tick()
+assert len(road.actors) == 2
+road.combat.clear()
+tick()
+assert len(agents) == 12 and not road.actors and len(road.resources) == 3
+assert "Choose" in meet()
+event("game-loaded")
+assert not road.resources
+tick()
+assert "Choose" in meet()
+assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 4
+road.nearby = True
+
+# Explicit meetings still require a world-sim confirmation.
+event("new-game")
+tick()
+assert "queued" in meet()
+tick(12)
+assert not road.actors and len(agents) == 12
+
+for failure in ("guard", "dialogue", "timeout", None):
+    road.fail = failure
+    road.visible = failure != "timeout"
+    assert "queued" in meet()
+    tick()
+    wagon().state = "materialized-online"
+    tick(14 if failure == "timeout" else 2)
+    if failure:
+        assert len(agents) == 12 and len(road.resources) == 3 and not road.actors
+        assert not json.loads(saved["mojave"])["visited"][0]
+    else:
+        assert len(road.actors) == 2
+        road.dead.add(road.trader)
+        tick()
+        assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 0
+        invoke("call-function", 10, [], ctx)
+        tick()
+        assert len(agents) == 12 and not road.actors
+
+event("game-loaded")
+assert not road.resources
+# Reuse the same definitions across many stops. No ended actor or order
+# may survive, and no stale dialogue may reach a subsequent trader.
+event("new-game")
+tick()
+for cycle in range(100):
+    if cycle:
+        days += 1
+        tick(13)
+    current = json.loads(saved["mojave"])
+    party = next(i for i, p in enumerate(current["parties"][:6])
+                 if not current["visited"][i] and
+                 p["progress"] < (12, 10, 11, 8, 16, 24, 13, 21, 19, 18)[p["road"]])
+    old_trader = road.trader
+    assert "queued" in invoke("call-function", 9, [Variant("int", party)], ctx).payload
+    tick()
+    agent = next(a for a in agents.values() if getattr(a, "agent-key") == f"mojave-{party:02}")
+    agent.state = "materialized-online"
+    tick(2)
+    assert len(road.actors) == 2 and len(road.resources) == 9
+    assert talk(old_trader, "trade").close and len(road.opened) == 1
+    invoke("call-function", 10, [], ctx)
+    tick()
+    assert len(agents) == 12 and len(road.resources) == 3
+    assert not road.actors and not road.aliases
+event("game-loaded")
+assert not road.resources and not road.bases
 print(f"Guest smoke test passed. Peak Wasmtime fuel per call = {max(fuel):,}")
