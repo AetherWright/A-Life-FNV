@@ -114,7 +114,7 @@ def invoke(name, *args):
 
 
 def event(name, data=None):
-    assert name in subscriptions
+    assert (data[0] if name == "combat" else name) in subscriptions
     invoke("on-event", Variant(name, data))
 
 
@@ -186,59 +186,136 @@ def meet():
     return invoke("call-function", 9, [Variant("int", 0)], ctx).payload
 
 
-# Start a natural encounter, let the engine defer its actual spawn.
-road.terrain = 8370.
-wagon().state = "materialized-online"
-road.visible = False
-tick(3)
-assert len(agents) == 11 and len(road.actors) == 2 and not road.trader
-road.visible = True
-tick()
-assert road.trader and len(road.resources) == 10
-assert "Primm" in talk(road.trader, "road").text
-assert talk(12, "trade").close and not road.opened
-# NVForever activate.rs passes the alias even when the root matched a real actor.
-assert "custom-activate" in subscriptions
+def status_text():
+    return invoke("call-function", 7, [], ctx).payload
+
+
 def activate(target):
     invoke("on-event-v02", Variant("custom-activate",record(target=target,actor=20)))
 
+
+def hit(target, attacker):
+    event("hit",record(target=target,attacker=attacker,weapon=None,projectile=None,
+                       damage=3.,body_part=None,critical=False,sneak=False))
+
+
+# Reproduce the 0.2.1 timeout. Neither spatial query sees a single owned NPC.
+assert {"custom-activate", "load-3d", "combat-start"} <= subscriptions
+road.terrain = 8370.
+wagon().state = "materialized-online"
+road.visible = False
+tick(18)
+assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
+assert "0.2.2" in status_text() and "trader alias escort alias" in status_text()
+assert road.confidence == dict.fromkeys(road.actors, 4)
+guard = next(a for a in road.actors if a != road.trader)
+alias = road.aliases[road.trader]
+assert talk(12, "trade").close
 activate(12)
 tick()
 assert not road.opened
-activate(road.aliases[road.trader])
+activate(alias)
 tick()
-assert road.opened == [road.trader]
-assert "barter requested" in invoke("call-function",7,[],ctx).payload
-invoke("call-function",12,[],ctx)
+assert road.opened == [road.trader] and "barter requested" in status_text()
+invoke("call-function", 12, [], ctx)
 tick()
 assert road.talked == [road.trader]
-assert talk(road.aliases[road.trader], "trade").close
+answer = talk(alias, "road")
+assert "Primm" in answer.text and getattr(answer, "duration-secs") > 0
+assert talk(alias, "trade").close
 tick()
-invoke("call-function",11,[],ctx)
+invoke("call-function", 11, [], ctx)
 tick()
 assert road.opened == [road.trader]*3
+road.opened.clear()
+road.player.x += 800.
+invoke("call-function", 11, [], ctx)
+tick()
+assert not road.opened and "closer" in status_text()
+road.player.x -= 800.
+hit(12, 20)
+hit(alias, road.aliases[guard])
+hit(alias, None)
+assert not road.attacks
+hit(alias, 20)
+assert road.attacks == [(road.trader, 20), (guard, 20)] and not road.fights
+hit(guard, 20)
+assert len(road.attacks) == 2 and "escort live" in status_text()
+activate(alias)
+tick()
+assert not road.opened
+tick(9)
+assert len(road.resources) == 10
+# Unknown inventory before the first sale must never zero the manifest.
+road.stock[0x151A3] = 0
+event("load-3d", road.trader)
+tick()
+assert "cargo unverified" in status_text()
+assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 6
+event("new-game")
+assert not road.confidence and not road.resources
+
+# No spatial results, an actual world id in a combat-start event, then a
+# fatal hit with no killer. Only the first participant is observable.
+tick()
+wagon().state = "materialized-online"
+tick(2)
+guard = next(a for a in road.actors if a != road.trader)
+road.combat.add(road.trader)
+event("combat", ("combat-start", road.trader, 20))
+assert road.attacks[-2:] == [(road.trader, 20), (guard, 20)]
+assert road.fights == [(road.trader, 20)]
+assert "trader combat escort alias" in status_text()
+event("death", record(actor=road.aliases[road.trader], killer=None))
+event("before-save")
+assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 0
+road.combat.clear()
+road.fights.clear()
+road.attacks.clear()
+event("new-game")
+tick()
+wagon().state = "materialized-online"
+tick(3)
+# The actual hit may carry a world ID, with no prior load event.
+guard = next(a for a in road.actors if a != road.trader)
+hit(guard, 20)
+assert road.attacks == [(road.trader, 20), (guard, 20)]
+assert road.fights == [(guard, 20)]
+assert "trader alias escort live" in status_text()
+road.fights.clear()
+road.attacks.clear()
+road.cell = 222
+tick()
+assert not road.actors and not road.confidence
+road.cell = 101
+event("new-game")
+tick()
+
+# Raw reference fallback succeeds even with no actor classification and
+# a different reported cell for the actor. Check inventory and native combat.
+road.ref_visible = True
+wagon().state = "materialized-online"
+tick(3)
+assert "trader live escort live" in status_text()
+assert "cargo tracked" in status_text()
+activate(road.trader)
+tick()
+assert road.opened == [road.trader]
 road.opened.clear()
 road.stock[0x151A3] -= 2
 event("before-save")
 assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 4
-def hit(target, attacker):
-    event("hit",record(target=target,attacker=attacker,weapon=None,projectile=None,
-                       damage=3.,body_part=None,critical=False,sneak=False))
-guard = next(a for a in road.actors if a!=road.trader)
-hit(12,20)
-hit(road.trader,guard)
-hit(road.trader,None)
-assert not road.fights
-hit(road.aliases[road.trader],20)
-hit(guard,20)
-assert road.fights == [(road.trader,20),(guard,20)]
-activate(road.trader)
-tick()
-assert not road.opened
-tick()
-assert "attack orders 2" in invoke("call-function",7,[],ctx).payload
-tick(8)
-assert len(road.resources)==10
+guard = next(a for a in road.actors if a != road.trader)
+hit(road.trader, guard)
+assert not road.fights and not road.attacks
+hit(road.trader, 20)
+hit(guard, 20)
+assert road.fights == road.attacks == [(road.trader, 20),(guard, 20)]
+assert "defense requests 2" in status_text()
+tick(10)
+assert len(road.resources) == 10
+road.ref_visible = False
+road.visible = True
 road.nearby = False
 road.combat.add(road.trader)
 tick()
@@ -261,22 +338,23 @@ assert "queued" in meet()
 tick(12)
 assert not road.actors and len(agents) == 12
 
-for failure in ("guard", "dialogue", "timeout", None):
+for failure in ("guard", "dialogue", None):
     road.fail = failure
-    road.visible = failure != "timeout"
     assert "queued" in meet()
     tick()
     wagon().state = "materialized-online"
-    tick(14 if failure == "timeout" else 2)
+    tick(2)
     if failure:
         assert len(agents) == 12 and len(road.resources) == 3 and not road.actors
+        assert not road.confidence
         assert not json.loads(saved["mojave"])["visited"][0]
     else:
         assert len(road.actors) == 2
         guard = next(a for a in road.actors if a!=road.trader)
         road.dead.add(road.trader)
         event("death",record(actor=road.trader,killer=20))
-        assert road.fights[-1]==(guard,20) and len(road.fights)==3
+        assert road.fights[-1] == (guard, 20) and len(road.fights) == 3
+        assert road.attacks == road.fights
         tick()
         assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 0
         invoke("call-function", 10, [], ctx)
@@ -308,7 +386,7 @@ for cycle in range(100):
     invoke("call-function", 10, [], ctx)
     tick()
     assert len(agents) == 12 and len(road.resources) == 3
-    assert not road.actors and not road.aliases
+    assert not road.actors and not road.aliases and not road.confidence
 event("game-loaded")
 assert not road.resources and not road.bases
 print(f"Guest smoke test passed. Peak Wasmtime fuel per call = {max(fuel):,}")

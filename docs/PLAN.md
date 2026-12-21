@@ -37,7 +37,7 @@ The [roadside adapter](../src/guest/roadside.rs) implements part of step 2 below
 
 - The [community NPC list](https://steamcommunity.com/sharedfiles/filedetails/?id=2927663703) gives the traveling merchant base as `0015C4DA` and Crimson Caravan guard as `000ED4D1`. Resolve these IDs from FalloutNV.esm and require NPC_ at runtime. Use a private faction and two owned template clones. Vanilla placed NPCs and their orders stay untouched. Check the inherited outfits and weapons in-game.
 - [NVForever's vendor code](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p2c1.rs#L1348-L1426) writes service flags on the base. Those flags should apply only to the cloned trader. The vendor gets a water target equal to cargo, one to three stimpaks and 150–300 caps, with timed restocking off. These are top-ups. Existing template inventory can exceed the targets.
-- World creation returns aliases. Wait up to twelve update attempts for exactly one loaded actor per owned base in the requested cell. Use live references for reads and orders. [Activation](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/activate.rs#L1386-L1425) can send the alias to the dialogue callback. Only those two IDs for the current trader can open its barter menu.
+- World creation returns aliases. Builds through 0.2.1 waited up to twelve update attempts for exactly one loaded actor per owned base in the requested cell. This blocked every interaction when either lookup failed. Version 0.2.2 removes that gate. [Activation](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/activate.rs#L1386-L1425) can send the alias to the dialogue callback. Only those two IDs for the current trader can open its barter menu.
 - On partial setup failure, release the acquired resources in reverse order. On success, mark that leg used. Departure at the next hub clears the marker. A temporary stop protects only that caravan from off-screen movement and losses. All other groups continue.
 - The previous save schema gains an optional visited array with a false default. Persist shipment losses and the used-stop marker, never actor IDs or handle tokens. Trade reconciliation uses the lowest observed trader water count relative to the starting inventory after barter opens. This is an estimate, not an engine receipt. Selling back goods never creates new strategic stock.
 - The pair retires beyond 3,000 units, subject to a combat hold out to 8,192, on a multi-step time jump, or on explicit dismissal. A reload resumes abstract travel. No live shop inventory, corpse or guard injuries are reconstructed.
@@ -49,6 +49,15 @@ Eight native tests include a one-year strategic soak and old-save migration. The
 ## 0.2.1 interaction and defense
 
 The player saw equipment on both actors but no conversation or defense. Normal activation now uses a custom Trade prompt and the owner-scoped CustomActivate callback to queue native barter. A proximity-checked console command bypasses activation. Dialogue remains separately accessible. Hit and death callbacks match both actor aliases and live IDs. Ignore missing sources and attacks from within the pair. Release passive orders and call StartCombat on surviving members against the source. Use a bounded attack order for idle actors and report engine combat flags. This requires game.write. The Wasm smoke test checks both paths, including stale IDs, friendly hits, duplicate attacks and a killing blow. Live validation remains open.
+
+## 0.2.2 orders and services at spawn
+
+The live report of “locating party” followed by a timeout pinned the failure to the old lookup gate. The cause of the missing search results remains unknown. I checked [the current code mod docs](https://github.com/LootJunkieAzza/NVForever/tree/2ff1d58ade0434b1aa3223ede1dd722929f3116a/docs/codemods) and kept the SDK pinned to the tested v0.10.1 release.
+
+- Follow the [quartermaster example](https://github.com/LootJunkieAzza/NVForever/blob/2ff1d58ade0434b1aa3223ede1dd722929f3116a/examples/codemods/bounty-camp/main.luau#L113-L140). Pass each spawn alias directly to AI orders and use the trader alias for the shop, prompt and dialogue. The [bridge](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p2c.rs#L894-L945) resolves both actor and follow or attack target. The vendor retries stock seeding until the reference exists.
+- Use [gameplay reads](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-codemod/src/runtime/gameplay.rs#L327-L384) on observed world IDs. Find each clone separately from load, hit, death, combat and activation events or periodic actor and unfiltered reference searches. Match only private bases. Use the stop location for range while the trader is unobserved and retire the stop if the player leaves that cell. Only subtract sold water if the starting inventory was read before the first barter request.
+- Apply a temporary confidence override of 4 to each owned NPC. Leave aggression alone. On an external hit, killing blow or combat start involving a member, release passive orders and issue attack orders to the survivors, including those already in combat. Also request native StartCombat for observed survivors. Release the attack orders after ten checks or when the enemy is gone. Resume guard duties after combat. Clear the confidence layer on cleanup.
+- Regression tests hold both NPCs out of spatial results beyond the old timeout, then exercise activation, both console commands, dialogue choices, attack orders, single-member detection, missing inventory, fatal events and cleanup. The 100-stop loop checks that the test host retains no stale confidence layers or encounter handles. A registered shop can still fail to appear if the engine rejects deferred placement. Use `ALife_End` to retire a stranded stop. Live UI and combat remain open checks.
 
 ## Implementation sequence
 
@@ -83,7 +92,7 @@ Add supply categories, faction-controlled depots, finite reinforcements, wounded
 
 ## In-game acceptance tests
 
-The 0.1.0 build was reported working by the player. The detailed checks below and the 0.2.0 encounter test still need a live installation.
+The 0.1.0 build was reported working by the player. The detailed checks below and the revised 0.2.2 encounter test still need a live installation.
 
 | Scenario | What to check |
 | --- | --- |

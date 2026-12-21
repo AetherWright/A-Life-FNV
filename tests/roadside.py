@@ -19,6 +19,10 @@ class Road:
         self.terrain = None
         self.nearby = True
         self.visible = True
+        self.ref_visible = False
+        self.confidence = {}
+        self.attacks = []
+        self.cell = 101
         self.dead = set()
         self.combat = set()
         self.stock = {}
@@ -62,20 +66,46 @@ class Road:
         # A placed vanilla merchant with the same source template is present.
         return [12] + (list(self.actors) if self.visible else [])
 
+    def resolve_alias(self, alias):
+        assert alias in self.aliases.values()
+        return next(i for i, val in self.aliases.items() if alias == val)
+
+    def live(self, actor):
+        assert actor not in self.aliases.values()
+        return actor
+
     def order(self, actor, *args):
-        assert actor in self.actors
+        self.resolve_alias(actor)
         return Variant("ok", self.resource("ai-order"))
 
+    def attack(self, actor, enemy):
+        self.attacks.append((self.resolve_alias(actor), enemy))
+        return self.order(actor)
+
+    def layer(self, spec, actor, value):
+        assert spec.mode == "override" and spec.weight == 1.0
+        assert spec.name == "roadside-confidence" and value == 4
+        self.confidence[self.resolve_alias(actor)] = value
+
+    def clear_layer(self, name):
+        assert name == "roadside-confidence"
+        self.confidence.clear()
+        return True
+
+    def prompt(self, target, name, verb):
+        assert target == Variant("world-ref", self.aliases[self.trader])
+        assert name == "Road Trader" and verb == "Trade"
+        return Variant("ok", self.resource("activator-prompt"))
+
     def vendor(self, spec):
-        assert spec.npc in self.actors
-        assert getattr(self.bases[self.actors[spec.npc]], "clone-from") == 0x15C4DA
+        self.trader = self.resolve_alias(spec.npc)
+        assert getattr(self.bases[self.actors[self.trader]], "clone-from") == 0x15C4DA
         assert getattr(spec, "restock-hours") == 0
-        self.trader = spec.npc
         self.stock = {s.item: s.count for s in spec.stock}
         return Variant("ok", self.resource("vendor"))
 
     def dialogue(self, target, node, greeting, choices):
-        assert target == Variant("actor-ref", self.trader)
+        assert target == Variant("actor-ref", self.aliases[self.trader])
         assert node == "alife_stop" and len(choices) == 3
         if self.fail == "dialogue":
             return Variant("err", record(code="failed", message="dialogue rejected"))
@@ -87,26 +117,29 @@ class Road:
             "form-type": lambda f: "NPC_" if f in (0x15C4DA, 0xED4D1) else "ALCH",
             "player": lambda: 20,
             "position": lambda ref: Variant("ok", self.player),
-            "cell": lambda ref: 101,
+            "cell": lambda ref: self.cell if ref == 20 else 102,
             "sample-terrain-height": lambda x, y: self.terrain,
-            "is-dead": self.dead.__contains__,
-            "in-combat": self.combat.__contains__,
+            "is-dead": lambda a: self.live(a) in self.dead,
+            "in-combat": lambda a: self.live(a) in self.combat,
             "is-disabled": lambda ref: False,
             "distance": lambda a, b: 300. if self.nearby else 4100.,
             "actors-in-radius": self.nearby_ids,
+            "refs-in-radius": lambda *args: list(self.actors) if self.ref_visible else [],
+            "set-confidence": self.layer,
+            "clear-layer": self.clear_layer,
             "base": lambda ref: self.actors.get(ref, 0x15C4DA),
             "define-faction": self.define,
             "define-npc": self.define,
             "spawn-world-ref": self.spawn,
             "order-guard": self.order,
             "order-follow": self.order,
-            "order-attack": self.order,
-            "start-combat": lambda actor, target: self.fights.append((actor,target)),
-            "open-dialogue": lambda trader, node: self.talked.append(trader),
-            "register-activator-prompt": lambda *args: Variant("ok",self.resource("activator-prompt")),
+            "order-attack": self.attack,
+            "start-combat": lambda actor, target: self.fights.append((self.live(actor),target)),
+            "open-dialogue": lambda trader, node: self.talked.append(self.resolve_alias(trader)),
+            "register-activator-prompt": self.prompt,
             "register-vendor": self.vendor,
             "register-dialogue-root": self.dialogue,
             "release-handle": self.release,
-            "open-barter": self.opened.append,
-            "count": lambda ref, item: self.stock.get(item, 0),
+            "open-barter": lambda actor: self.opened.append(self.resolve_alias(actor)),
+            "count": lambda ref, item: self.stock.get(item, 0) if self.live(ref) == self.trader else 0,
         }

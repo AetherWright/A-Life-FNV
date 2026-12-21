@@ -38,7 +38,16 @@ thread_local! {
 impl CodeModV03 for Mojave {
     fn init() -> Result<(), String> {
         use events::Kind::*;
-        for kind in [GameLoaded, NewGame, BeforeSave, Tick, Hit, Death] {
+        for kind in [
+            GameLoaded,
+            NewGame,
+            BeforeSave,
+            Tick,
+            Hit,
+            Death,
+            Load3d,
+            CombatStart,
+        ] {
             events::subscribe(events::Filter {
                 kind,
                 subject: None,
@@ -95,8 +104,12 @@ impl CodeModV03 for Mojave {
                 }
                 s.save();
             }
-            Event::Hit(h) => s.road.defend(h.target, h.attacker),
-            Event::Death(d) => s.road.defend(d.actor, d.killer),
+            Event::Load3d(id) => s.road.loaded(id),
+            Event::Combat((events::Kind::CombatStart, actor, target)) => {
+                s.road.defend(actor, target, false)
+            }
+            Event::Hit(h) => s.road.defend(h.target, h.attacker, false),
+            Event::Death(d) => s.road.defend(d.actor, d.killer, true),
             Event::Tick(dt) => s.tick(dt),
             _ => (),
         });
@@ -180,14 +193,15 @@ impl Session {
             .into();
         };
         format!(
-            "A-Life {}/{} proxies | step {} | delivered {} | stolen {} | repelled {} | {}",
+            "A-Life {} | {} | {}/{} proxies | step {} | delivered {} | stolen {} | repelled {}",
+            env!("CARGO_PKG_VERSION"),
+            self.road.status(),
             self.active,
             w.parties.len(),
             w.cursor,
             w.stats.delivered,
             w.stats.stolen,
-            w.stats.repelled,
-            self.road.status()
+            w.stats.repelled
         )
     }
 
