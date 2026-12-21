@@ -1,12 +1,28 @@
-# A-Life FNV · 0.5.0
+# A-Life FNV · 0.6.0
 
-A Rust code mod for **NVForever v0.10.1**. Six caravans, three patrols and three raiding parties travel between eight Mojave locations. One caravan or patrol at a time can become a pair of NPCs walking along its current route.
+Three Rust code mods for **NVForever v0.10.1**. Six caravans, three patrols and three raiding parties travel between eight Mojave locations. One caravan or patrol at a time can become a pair of NPCs walking along its current route.
 
 [Implementation plan](docs/PLAN.md) · [Roadside encounters](src/guest/roadside.rs) · [Supplies](src/guest/roadside/supplies.rs) · [Shop deliveries](src/guest/shops.rs) · [Simulation](src/lib.rs) · [Map](src/map.rs)
 
+## Install and check the split
+
+Replace the earlier build and keep a separate test save. For MO2, install the ZIP with its three folders under `NVForever/CodeMods/`. For manual installation, copy those three folders into the **lowercase** `codemods/` directory in your NVForever home. Each folder should contain one manifest and one Wasm file. Use one installation method.
+
+Enable all three in NVForever and review the permissions. New mods start disabled. Restart the game after changing the set of modules. Load the save, close the console for a couple of seconds and run **`ALife_Modules`**. With no encounter active and enough free slots, expect `Caravans/core 6/64 | Patrols 3/64 | Raiders 3/64`.
+
+| Folder | Responsibilities | Permissions to check |
+| --- | --- | --- |
+| `alife-fnv` | Caravans, simulation, saves, roads, commands, live NPCs and deliveries | Adds `interop.call` |
+| `alife-patrols` | Owns the three military map agents | `events`, `world.sim`, `interop.export` |
+| `alife-raiders` | Owns the three off-screen raider agents | `events`, `world.sim`, `interop.export` |
+
+Both helpers require this exact version of the core. If one is missing at load, the core takes its parties and reports “in core”. If an active helper stops responding, the core reports the error and keeps that role assigned to the helper to avoid duplicates. The simulation keeps running. The numbers count successful agent updates, excluding any group currently walking in person. NVForever shares a limit of 256 agents across all mods.
+
+**Patrol test.** On an unused leg outdoors, run `ALife_Pass 6` and resume play. Once both soldiers start walking, expect `Patrols 2/64`. Use `ALife_End`, resume and check that the count returns to three. Try `ALife_Track 9` for a raiding party. Save and reload, then check a known recording with `ALife_Road 1` if you surveyed Primm–Outpost. Completed roads and shipments use the same save keys as 0.5.0.
+
 ## Test road navigation
 
-Replace the previous version with 0.5.0 and restart NVForever. Use one copy on a separate save. Check `ALife_Status` after returning to gameplay. Old saves start with automatic navigation on all ten roads.
+Check `ALife_Status` after returning to gameplay. Roads without a completed survey use automatic navigation.
 
 **Quick check.** Stand near a bend along the Mojave Outpost–Primm highway. Use `ALife_Track 1` to check the NCR supply caravan's direction, then `ALife_Pass 1`. Resume gameplay. Use `ALife_Status` when the pair appears. Watch the leader take the bend, trade partway through and let the escort catch up. A group can meet you once per leg. For a natural pass, leave the party unstaged.
 
@@ -38,7 +54,7 @@ For the full Outpost–Primm run, start on the road near either town. Enter **`A
 
 ## Test a roadside stop
 
-1. Keep a disposable save from before the meeting. Replace the previous build with the new ZIP in MO2, or put just `codemod.toml` and `mod.wasm` in `codemods/alife-fnv/` under the NVForever home. Enable one copy and restart. Use `ALife_Status` to verify **0.5.0**.
+1. Keep a disposable save from before the meeting. Use `ALife_Status` to verify **0.6.0**.
 2. Stand outdoors in the Mojave on fairly level open ground. If a party is already present, check its number. Use `ALife_End` and let the game run for a second to clear it. Run `ALife_Meet 0` and close the console to bring in a stationary trader and escort. Each group gets one encounter per road leg. Choose another unused caravan with water if necessary.
 3. Activate the trader. **Trade opens dialogue** with purified water for 10 caps and stimpaks for 35. Buy water and compare your inventory, caps and `ALife_Track 0`. With a six-unit shipment, buying one leaves five for the destination. The direct sale should work even when status reports two aliases. An empty shipment can still sell medical supplies.
 4. Check `ALife_Status`. **carried** means the trader holds the shipment. **manifest** means the live reference is still unknown. **partial** means at least one stack could not be confirmed. Direct purchases work in all three modes. Try the native barter option separately. The engine may filter the goods. Items you sell to temporary NPCs can disappear when the encounter ends.
@@ -74,6 +90,7 @@ NCR patrols draw one supply unit at departure. An empty town leaves its departin
 
 | Console command | Purpose |
 | --- | --- |
+| `ALife_Modules` | Check world-sim ownership, active counts and errors. |
 | `ALife_Status` | Show version, party, mode, last request, actor states, available supplies and world totals. |
 | `ALife_Track 0` | Check route, progress, cargo, local danger and destination stock for IDs 0–11. |
 | `ALife_Road 1` | Check road, stored distance and recording progress. |
@@ -92,7 +109,7 @@ A moving alias may have left its original coordinates. Use the interaction key f
 
 ## Limits of this build
 
-- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.5.0 pathing tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
+- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.6.0 module and pathing tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
 - Unrecorded journeys use straight lines between cell centers outside encounters. Natural encounters now check for walkers on the next gameplay frame after streaming in at 3,200 units. The old walking cutoff was 1,400. A loaded neighboring cell can host the pair when a nearby static object identifies the correct grid square and world. Terrain, active combat, other encounters and cell availability can delay a swap. Local movement still depends on engine pathfinding.
 - Water is strategic cargo. Stimpaks and caps belong to the encounter. A fall in carried water reduces the shipment, including losses to theft or native barter. Depositing extra goods never increases the shipment. A dead trader delivers nothing.
 - A passage lasts up to roughly 75 seconds of active walking checks. Interaction pauses movement for about 12 seconds. Corpses retire after roughly two minutes outside combat, on departure, time jumps or dismissal. A killed trader loses the shipment. Survivor injuries and deaths are not permanent across legs.
@@ -104,23 +121,22 @@ Use recent stable Rust via rustup, Git and the [v0.10.1 release](https://github.
 
 ```sh
 rustup target add wasm32-wasip2
-cargo test --locked
+cargo test --workspace --locked
 cargo run --locked --example mojave
-fnvtool codemod build .
-fnvtool codemod check .
-fnvtool codemod package . --out ../alife-fnv.zip
+python tools/package.py
 ```
 
-On Linux, set `NVFOREVER_DATA` to the game's Data folder for the optional game-file comparison. The archive should have exactly two entries under `NVForever/CodeMods/alife-fnv/`. The generated Wasm and ZIP are build outputs.
+On Linux, set `NVFOREVER_DATA` to the game's Data folder for the optional game-file comparison. The packaging script requires Python 3.11+, builds and checks the three modules and their load order, then writes a verified six-file ZIP to the parent directory. The generated Wasm and ZIP are build outputs.
 
 For an optional integration test of the compiled component, run the following in a Python virtual environment from this directory.
 
 ```sh
 python -m pip install wasmtime==51.0.0
 python tests/guest.py
+python tests/guest.py --split
 ```
 
-This test supplies synthetic NVForever imports. The quota, invalid-save, timeout and rejected setup messages are intentional. It exercises the actual Wasm exports and console functions, but cannot check visuals, engine scheduling or real save files.
+The first run tests the standalone core. The second runs all three Wasm components in separate stores with synthetic NVForever imports and checks ownership, patrol handoff, interrupted calls and fallback. The quota, invalid-save, timeout and rejected setup messages are intentional. It exercises the actual Wasm exports and console functions, but cannot check visuals, engine scheduling or real save files.
 
 ## Baseline
 

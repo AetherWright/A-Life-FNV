@@ -8,7 +8,6 @@ use nvforever_codemod::{
         DialogueChoiceEvent, DialogueResponse, DialogueTarget, FactionDef, LayerSpec, MoveSpeed,
         NpcDef, NpcFactionRank, OwnedHandle, SpawnRefSpec, VendorItem, VendorSpec,
     },
-    v03::{SimAgentSnapshot, SimAgentState},
 };
 
 mod navigation;
@@ -987,7 +986,7 @@ impl Roadside {
         }
     }
 
-    pub fn tick(&mut self, w: &mut World, agents: &[SimAgentSnapshot], survey: &survey::Survey) {
+    pub fn tick(&mut self, w: &mut World, agents: &[traffic::Agent], survey: &survey::Survey) {
         if self.end {
             self.reconcile(w);
             self.finish("Stop dismissed");
@@ -1014,14 +1013,10 @@ impl Roadside {
     fn try_stop(
         &mut self,
         w: &mut World,
-        agents: &[SimAgentSnapshot],
+        agents: &[traffic::Agent],
         survey: &survey::Survey,
     ) -> Result<()> {
-        let online = |a: &SimAgentSnapshot| {
-            a.world_id == WASTELAND_NV
-                && a.state == SimAgentState::MaterializedOnline
-                && matches!(a.kind, SimAgentKind::Caravan | SimAgentKind::Squad)
-        };
+        let online = |a: &traffic::Agent| a.online;
         if self.request.is_none() && !agents.iter().any(online) {
             return Ok(());
         }
@@ -1035,10 +1030,9 @@ impl Roadside {
             if !w.can_stop(id) {
                 return Err("This caravan has already stopped or arrived".into());
             }
-            let key = format!("mojave-{id:02}");
             let a = agents
                 .iter()
-                .find(|a| a.agent_key == key)
+                .find(|a| a.id == id)
                 .ok_or("No engine slot for this party")?;
             if n == 0 {
                 // Use the real wagon's worldspace filter for an explicit test meeting.
@@ -1048,8 +1042,7 @@ impl Roadside {
                     rendezvous(here)
                 }
                 .ok_or("No nearby ground. Try open, level terrain.")?;
-                world_sim::update_sim_agent(a.handle, Some(pos), Some(&[]), Some(0.), None)
-                    .map_err(message)?;
+                a.stage(pos)?;
                 self.request = Some((id, 1));
                 return Ok(());
             }
@@ -1066,7 +1059,7 @@ impl Roadside {
                 .iter()
                 .filter(|a| online(a))
                 .filter_map(|a| {
-                    let id = a.agent_key.strip_prefix("mojave-")?.parse().ok()?;
+                    let id = a.id;
                     if !w.can_stop(id) || distance(a.pos, here) > STREAM_IN + 256. {
                         return None;
                     }
@@ -1137,10 +1130,7 @@ impl Roadside {
             supplies: Supplies::new(t, w.parties[id].cargo),
             activated: false,
         };
-        if let Err(e) = stop
-            .register(t, w)
-            .and_then(|()| world_sim::unregister_sim_agent(a.handle).map_err(message))
-        {
+        if let Err(e) = stop.register(t, w).and_then(|()| a.retire()) {
             stop.release();
             return Err(e);
         }

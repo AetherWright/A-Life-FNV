@@ -1,11 +1,20 @@
 """Run mod.wasm against a small Wasmtime host. No game files required."""
 import json
+import sys
+
 from wasmtime import Config, Engine, Store, WasiConfig
 from wasmtime.component import Component, FuncType, Linker, Variant
 
-
 from roadside import Road, record
 
+split = "--split" in sys.argv
+CORE = "alife-fnv"
+PATROLS = "alife-patrols"
+RAIDERS = "alife-raiders"
+owners = {}
+workers = {}
+exports = []
+unreachable = set()
 road = Road()
 agents = {}
 saved = {}
@@ -16,7 +25,7 @@ limit = 12
 serial = 0
 
 
-def register(spec):
+def register(spec, owner=CORE):
     global serial
     assert spec.kind in ("caravan", "squad")
     assert getattr(spec, "world-id") == 0xDA726
@@ -31,10 +40,17 @@ def register(spec):
     setattr(spec, "waypoint-index", 0)
     setattr(spec, "materialized-ref", None)
     agents[serial] = spec
+    owners[serial] = owner
     return Variant("ok", spec.handle)
 
 
-def update(handle, pos, route, speed, payload):
+def remove_agent(handle, owner):
+    assert owners.pop(handle.token) == owner
+    del agents[handle.token]
+
+
+def update(handle, pos, route, speed, payload, owner=CORE):
+    assert owners[handle.token] == owner
     spec = agents[handle.token]
     assert 0 <= speed <= 2000
     spec.pos, spec.route, spec.speed = pos, route, speed
@@ -43,6 +59,8 @@ def update(handle, pos, route, speed, payload):
 
 
 def script(name, params, result):
+    if name == "ALife_Modules":
+        return 19
     if name in ("ALife_Record","ALife_Road"):
         return 17 if name=="ALife_Record" else 18
     if name in ("ALife_Shops","ALife_Deliveries"):
@@ -69,11 +87,33 @@ def remove(key):
     saved.pop(key, None)
 
 
+def bindings(owner):
+    def export(name, schema):
+        assert owner != CORE and name == "traffic_v1"
+        exports.append(record(mod_id=owner, fn_name=name, schema_hint=schema))
+    return {
+        "register-sim-agent": lambda spec: register(spec,owner),
+        "unregister-sim-agent": lambda h: remove_agent(h,owner),
+        "update-sim-agent": lambda *args: update(*args,owner=owner),
+        "list-sim-agents": lambda: [a for k,a in agents.items() if owners[k]==owner],
+        "export-function": export,
+    }
+
+
+def rpc(target, fn, data):
+    if target in unreachable:
+        return record(code="failed",message="offline")
+    assert target in workers and len(data)<=8192
+    result=workers[target]("on-interop-call",CORE,fn,data)
+    if isinstance(result,bytes):
+        assert len(result)<=8192
+    return result
+
+
 calls = {
-    "register-sim-agent": register,
-    "unregister-sim-agent": lambda h: agents.__delitem__(h.token),
-    "update-sim-agent": update,
-    "list-sim-agents": lambda: list(agents.values()),
+    **bindings(CORE),
+    "list-mod-exports": lambda target: [e for e in exports if target in (None,getattr(e,"mod-id"))],
+    "call-mod": rpc,
     "subscribe": lambda f: subscriptions.add(f if isinstance(f, str) else f.kind),
     "subscribe-v03": subscriptions.add,
     "register": script,
@@ -91,42 +131,70 @@ calls = {
 config = Config()
 config.consume_fuel = True
 engine = Engine(config)
-component = Component.from_file(engine, "mod.wasm")
-store = Store(engine)
-store.set_wasi(WasiConfig())
-linker = Linker(engine)
-linker.add_wasip2()
-with linker.root() as root:
-    for name, interface in component.type.imports(engine).items():
-        if not name.startswith("nvforever:"):
-            continue
-        with root.add_instance(name) as module:
-            for key, item in interface.ty.exports(engine).items():
-                if isinstance(getattr(item, "ty", item), FuncType):
-                    module.add_func(key, lambda _, *args, f=calls[key]: f(*args))
-
-store.set_fuel(200_000_000)
-instance = linker.instantiate(store, component)
-
-
 fuel = []
 
 
-def invoke(name, *args):
-    store.set_fuel(10_000_000)
-    f = instance.get_func(store, name)
-    result = f(store, *args)
-    f.post_return(store)
-    fuel.append(10_000_000 - store.get_fuel())
-    return result
+def instantiate(path, imports):
+    component = Component.from_file(engine, path)
+    store = Store(engine)
+    store.set_wasi(WasiConfig())
+    linker = Linker(engine)
+    linker.add_wasip2()
+    with linker.root() as root:
+        for name, interface in component.type.imports(engine).items():
+            if not name.startswith("nvforever:"):
+                continue
+            with root.add_instance(name) as module:
+                for key, item in interface.ty.exports(engine).items():
+                    if isinstance(getattr(item, "ty", item), FuncType):
+                        module.add_func(key, lambda _, *args, f=imports[key]: f(*args))
+
+    store.set_fuel(200_000_000)
+    instance = linker.instantiate(store, component)
+
+    def call(name, *args):
+        nested_start = len(fuel)
+        store.set_fuel(10_000_000)
+        f = instance.get_func(store, name)
+        result = f(store, *args)
+        f.post_return(store)
+        # The game charges nested workers to the caller's budget.
+        used = 10_000_000 - store.get_fuel() + sum(fuel[nested_start:])
+        assert used <= 10_000_000, (name, used)
+        fuel[nested_start:] = [used]
+        return result
+    return call
+
+
+invoke = instantiate("mod.wasm", calls)
 
 
 def event(name, data=None):
     assert (data[0] if name == "combat" else name) in subscriptions
     invoke("on-event", Variant(name, data))
+    if name in ("game-loaded","new-game"):
+        for worker in workers.values():
+            worker("on-event", Variant(name, data))
 
 
 assert invoke("init") is None
+if split:
+    for role in ("patrols","raiders"):
+        owner = "alife-" + role
+        workers[owner] = instantiate(f"fragments/{role}/mod.wasm", {
+            **bindings(owner), "subscribe": lambda _: None, "write": print,
+        })
+        assert workers[owner]("init") is None
+    assert len(exports) == 2
+    for caller, body, reason in [
+        ("unknown",b'"List"',"denied"),
+        (CORE,b'{"Retire":0}',"denied"),
+        (CORE,b'{"Retire":9}',"denied"),
+        (CORE,b'bad json',"invalid-arg"),
+    ]:
+        result = workers[PATROLS]("on-interop-call", caller, "traffic_v1", body)
+        assert result.code == reason
+
 assert {"sim-agent-materialized", "sim-agent-dematerialized"} <= subscriptions
 event("game-loaded")
 event("tick", 0.5)
@@ -153,6 +221,15 @@ ctx = record(calling_ref=None, self_ref=None, unit="console")
 status = invoke("call-function", 7, [], ctx)
 print(status)
 assert "12/12" in status.payload
+def modules():
+    return invoke("call-function",19,[],ctx).payload
+
+if split:
+    print(modules())
+    assert modules() == "Caravans/core 6/64 | Patrols 3/64 | Raiders 3/64"
+    assert list(owners.values())==[CORE]*6+[PATROLS]*3+[RAIDERS]*3
+else:
+    assert "12/64" in modules() and "Patrols in core" in modules()
 detail = invoke("call-function", 8, [Variant("int", 0)], ctx)
 assert "Caravan" in detail.payload and "road risk" in detail.payload
 print(detail)
@@ -214,7 +291,7 @@ wagon().state = "materialized-online"
 road.visible = False
 tick(18)
 assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
-assert "0.5.0" in status_text() and "trader alias escort alias" in status_text()
+assert "0.6.0" in status_text() and "trader alias escort alias" in status_text()
 assert road.confidence == dict.fromkeys(road.actors, 4)
 guard = next(a for a in road.actors if a != road.trader)
 alias = road.aliases[road.trader]
@@ -503,6 +580,9 @@ for party, faction in [(1,301),(6,301),(7,301),(8,302)]:
     dx,dy = start_pos.x-road.player.x,start_pos.y-road.player.y
     assert dx*(dest.x-road.player.x)+dy*(dest.y-road.player.y) < 0
     if party >= 6:
+        if split:
+            assert "Patrols 2/64" in modules()
+            assert list(owners.values()).count(PATROLS)==2
         assert "No living trader" in invoke("call-function",11,[],ctx).payload
         assert not any(k=="vendor" for k,_ in road.resources.values())
         assert "patrol" in status_text()
@@ -747,4 +827,20 @@ tick(12)
 for i in range(10):
     assert "recorded" in command(18,i)
 
+if split:
+    # A failed reply never permits a duplicate local registration.
+    event("new-game")
+    tick()
+    unreachable.add(PATROLS)
+    tick(3)
+    assert "offline" in modules() and len(agents)==12
+    unreachable.clear()
+    event("tick",11.)
+    assert "Patrols 3/64" in modules() and "offline" not in modules()
+    # Load with just one helper. The save stays authoritative in the core.
+    exports[:] = [e for e in exports if getattr(e,"mod-id")==RAIDERS]
+    event("game-loaded")
+    tick()
+    assert list(owners.values())==[CORE]*9+[RAIDERS]*3
+    assert "Patrols in core" in modules() and "Raiders 3/64" in modules()
 print(f"Guest smoke test passed. Peak Wasmtime fuel per call = {max(fuel):,}")

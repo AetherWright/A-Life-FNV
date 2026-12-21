@@ -111,6 +111,21 @@ Simplify the short section to a 40-unit tolerance before asking the [live path p
 
 For live verification, compare a staged pass on a corner with the same corner after a survey, then watch the reverse direction without staging. Check disappearing road meshes, bridge height, escort spacing and the transition back to strategic travel. Future work includes joining recorded endpoints across towns, sharing tested routes across saves and following a caravan through multiple consecutive walking windows.
 
+## 0.6.0 split and player caravan plan
+
+The [API 0.3 limits](https://github.com/LootJunkieAzza/NVForever/blob/47c967af3a2ecaa69ffd813249d1d273a83f9a5a/docs/codemods/api-0.3.md#L194-L202) and [v0.10.1 host](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-codemod/src/runtime/v03.rs#L2717-L2742) allow 64 simulation agents per mod and 256 across the game. Three owners could eventually register up to 192 parties if other mods leave enough room. Each agent represents one party. The test roster stays at twelve with one live encounter at a time.
+
+[The core](../src/guest/traffic.rs) discovers exports on the first gameplay tick. [The two helpers](../fragments/worker.rs) depend on the core and publish `traffic_v1`. Each accepts only its own IDs from `alife-fnv`. [Requests](../traffic/src/lib.rs) carry positions, destinations, speeds and labels. The owner looks up and uses its own [world-sim handles](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-codemod/src/runtime/v03.rs#L2833-L2860). The core asks the patrol owner for nearby encounter candidates and retires the selected projection when its actors take over. Raiders remain off-screen. There is one clock, one set of shipment records and one resolution of a raid. Helpers write no save data.
+
+[Interop calls](https://github.com/LootJunkieAzza/NVForever/blob/47c967af3a2ecaa69ffd813249d1d273a83f9a5a/docs/codemods/api-0.3.md#L140-L151) share caller fuel and allow 8,192 bytes per message. Before raising the roster, migrate fixed IDs and save records, split large updates into bounded pages, stagger updates and prioritize parties near the player when slots run low. Test with other mods consuming global slots and measure frame time and combined fuel. Keep the economy stable by scaling shipment demand and raid frequency separately from visible traffic.
+
+### Future dispatch pilot
+
+1. Keep completed `road-v1-*` surveys as shared geometry. Give a player contract its own ID, direction, road sequence, cargo and escort. Pin a route revision at departure so re-recording a bend affects the next trip. Start with Primm–Outpost in both directions.
+2. Offer a departure board via [terminal choices](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/schemas/codemod/wit-v02/world.wit#L1044-L1057) or a [menu with an inventory grid](https://github.com/LootJunkieAzza/NVForever/blob/47c967af3a2ecaa69ffd813249d1d273a83f9a5a/docs/codemods/api-0.3.md#L163-L172). Verify stock and payment at confirmation. Persist a single dispatch receipt and test save/load during departure, ambush and settlement before risking player caps.
+3. Feed the same shipment through roadside sales, theft and shop delivery. Only credit the player for cargo accounted for at the destination. Test a missed delivery, a return trip and a killed escort.
+4. For night identification, test [world and bone light anchors](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/schemas/codemod/wit-v02/world.wit#L115-L155) with dim caravan point lights and patrol spotlights. Check distance culling, real actor references, frame cost and cleanup before enabling lights.
+
 ## Implementation sequence
 
 ### 1. Make one road believable

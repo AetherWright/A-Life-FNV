@@ -1,6 +1,6 @@
 [package]
 name = "alife-fnv"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 publish = false
 
@@ -8,7 +8,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-nvforever-codemod = { git = "https://github.com/LootJunkieAzza/NVForever.git", rev = "9380034384a0e8ba3191b77e655a24ff7ac1f167" }
+nvforever-codemod.workspace = true
+alife-traffic.workspace = true
 
 [profile.release]
 opt-level = "s"
@@ -20,3 +21,11 @@ strip = "debuginfo"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[workspace]
+members = ["traffic", "fragments/patrols", "fragments/raiders"]
+resolver = "2"
+
+[workspace.dependencies]
+alife-traffic = { path = "traffic" }
+nvforever-codemod = { git = "https://github.com/LootJunkieAzza/NVForever.git", rev = "9380034384a0e8ba3191b77e655a24ff7ac1f167" }

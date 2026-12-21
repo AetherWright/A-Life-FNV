@@ -4,7 +4,33 @@ version = 4
 
 [[package]]
 name = "alife-fnv"
-version = "0.5.0"
+version = "0.6.0"
+dependencies = [
+ "alife-traffic",
+ "nvforever-codemod",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "alife-patrols"
+version = "0.6.0"
+dependencies = [
+ "alife-traffic",
+ "nvforever-codemod",
+]
+
+[[package]]
+name = "alife-raiders"
+version = "0.6.0"
+dependencies = [
+ "alife-traffic",
+ "nvforever-codemod",
+]
+
+[[package]]
+name = "alife-traffic"
+version = "0.6.0"
 dependencies = [
  "nvforever-codemod",
  "serde",

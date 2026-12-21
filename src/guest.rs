@@ -2,21 +2,21 @@
 mod roadside;
 mod shops;
 mod survey;
+mod traffic;
 use super::*;
+use alife_traffic::{self as fleet, STREAM_IN, WORLD as WASTELAND_NV};
 use nvforever_codemod::{
     events, export_codemod_v03, game_time, log, script, storage,
     types::Vec3,
     v02::{
         events_v02, spatial_query, DialogueChoiceEvent, DialogueResponse, EventKindV02, EventV02,
     },
-    v03::{events_v03, world_sim, CodeModV03, EventKindV03, EventV03, SimAgentKind, SimAgentSpec},
+    v03::{events_v03, world_sim, CodeModV03, EventKindV03, EventV03},
     CallCtx, Event, Value,
 };
 use std::cell::{Cell, RefCell};
 
-const STREAM_IN: f32 = 3200.;
 const KEY: &str = "mojave";
-const WASTELAND_NV: u32 = 0x000D_A726;
 
 // The host owns one shared iterator. Never carry it across callbacks or
 // invoke another walk inside it. Reject truncated results as ambiguous.
@@ -51,7 +51,7 @@ struct Session {
     world: Option<World>,
     blocked: bool,
     elapsed: f32,
-    retry: f32,
+    traffic: traffic::Traffic,
     active: usize,
     road: roadside::Roadside,
     shops: shops::Shops,
@@ -59,6 +59,7 @@ struct Session {
 }
 
 thread_local! {
+    static MODULES_ID: Cell<u32> = const {Cell::new(0)};
     static ROAD_ID: Cell<u32> = const {Cell::new(0)};
     static RECORD_ID: Cell<u32> = const {Cell::new(0)};
     static SHOPS_ID: Cell<u32> = const { Cell::new(0) };
@@ -115,6 +116,10 @@ impl CodeModV03 for Mojave {
         )
         .map_err(|e| e.message)?;
         TRACK_ID.set(id);
+        MODULES_ID.set(
+            script::register("ALife_Modules", &[], script::ParamType::Text)
+                .map_err(|e| e.message)?,
+        );
         MEET_ID.set(
             script::register(
                 "ALife_Meet",
@@ -255,6 +260,15 @@ impl CodeModV03 for Mojave {
     }
 
     fn call_function(id: u32, args: &[Value], _: &CallCtx) -> Result<Value, String> {
+        if id == MODULES_ID.get() {
+            return Ok(Value::Text(SESSION.with_borrow(|s| {
+                if s.world.is_some() {
+                    s.traffic.report()
+                } else {
+                    s.status()
+                }
+            })));
+        }
         if id == ROAD_ID.get() || id == RECORD_ID.get() {
             let n = args.first().and_then(Value::as_int).unwrap_or(-3);
             return SESSION.with_borrow_mut(|s| {
@@ -380,12 +394,7 @@ impl Session {
                 log::write(log::Level::Warn, &e.message);
             }
         }
-        // Remove only our own old visual projections on a same-session reload.
-        for agent in world_sim::list_sim_agents() {
-            if let Err(e) = world_sim::unregister_sim_agent(agent.handle) {
-                log::write(log::Level::Warn, &e.message);
-            }
-        }
+        fleet::clear();
     }
 
     fn save(&self) {
@@ -408,6 +417,7 @@ impl Session {
         let first = self.world.is_none();
         if first {
             self.survey.load();
+            self.traffic.discover();
             self.world = match storage::get(KEY) {
                 Some(data) => World::restore(&data),
                 None => Some(World::new(now)),
@@ -433,27 +443,26 @@ impl Session {
         }
         let dispatched = self.shops.dispatch(w);
         self.elapsed += dt.max(0.0);
-        self.retry = (self.retry - dt.max(0.0)).max(0.0);
+        self.traffic.advance(dt);
         if !first && !changed && !dispatched && self.elapsed < 0.5 {
             return;
         }
         self.elapsed = 0.0;
         let fraction = (time - w.cursor as f64).clamp(0.0, 1.0) as f32;
         let scale = game_time::time_scale();
-        let agents = world_sim::list_sim_agents();
+        let local = world_sim::list_sim_agents();
+        let agents = self.traffic.visible(&local);
         let before = self
             .road
             .id()
             .map(|i| (i, w.can_stop(i), w.parties[i].cargo));
         self.survey.sample(false);
         self.road.tick(w, &agents, &self.survey);
-        let mut active = 0;
-        let mut error = None;
+        let mut rows = Vec::with_capacity(w.parties.len());
         for (id, p) in w.parties.iter().enumerate() {
             if self.road.held(id) {
                 continue;
             }
-            let key = format!("mojave-{id:02}");
             let (from, to) = p.endpoints();
             let (pos, dest, length) = if let Some(([x, y, z], [tx, ty, tz], length)) =
                 self.survey.projection(*p, fraction)
@@ -485,52 +494,16 @@ impl Session {
             }
             // Engine routes wrap. Give it only the next short target and
             // correct by distance along the road on the next projection.
-            let route = [dest];
             let speed = (length * scale / (600. * f32::from(ROADS[p.road].2))).clamp(0., 2000.);
-            let payload = format!("{:?} {from}->{to} cargo={}", p.role, p.cargo).into_bytes();
-            let result = if let Some(a) = agents.iter().find(|a| a.agent_key == key) {
-                world_sim::update_sim_agent(
-                    a.handle,
-                    Some(pos),
-                    Some(&route),
-                    Some(speed),
-                    Some(&payload),
-                )
-            } else if self.retry == 0.0 {
-                world_sim::register_sim_agent(&SimAgentSpec {
-                    agent_key: key,
-                    kind: if p.role == Role::Caravan {
-                        SimAgentKind::Caravan
-                    } else {
-                        SimAgentKind::Squad
-                    },
-                    world_id: WASTELAND_NV,
-                    pos,
-                    route: route.to_vec(),
-                    speed,
-                    stream_in_radius: STREAM_IN,
-                    stream_out_radius: 5120.,
-                    tick_interval_secs: 60.,
-                    faction_id: None,
-                    actor_form: None,
-                    payload,
-                })
-                .map(|_| ())
-            } else {
-                continue;
-            };
-            match result {
-                Ok(()) => active += 1,
-                Err(e) => error = Some(e.message),
-            }
+            rows.push(fleet::Projection {
+                id,
+                pos: fleet::coords(pos),
+                dest: fleet::coords(dest),
+                speed,
+                label: format!("{:?} {from}->{to} cargo={}", p.role, p.cargo),
+            });
         }
-        if let Some(msg) = error {
-            if self.retry == 0.0 {
-                log::write(log::Level::Warn, &format!("A-Life projection: {msg}"));
-                self.retry = 10.;
-            }
-        }
-        self.active = active;
+        self.active = self.traffic.sync(&local, rows);
         // Checkpoint stock and the once-per-leg marker when they change.
         let after = self
             .road
