@@ -15,9 +15,9 @@ fn loading_during_catch_up_matches_uninterrupted_play() {
     let mut restored = World::restore(&skipped.snapshot()).unwrap();
     while restored.advance(end) > 0 {}
     assert_eq!(direct, restored);
-    assert_eq!(restored.stats().delivered, 951);
-    assert_eq!(restored.stats().stolen, 222);
-    assert_eq!(restored.stats().repelled, 133);
+    assert_eq!(restored.stats().delivered, 862);
+    assert_eq!(restored.stats().stolen, 264);
+    assert_eq!(restored.stats().repelled, 121);
 }
 
 #[test]
@@ -34,7 +34,7 @@ fn patrol_turns_raiders_back_and_an_unguarded_caravan_loses_cargo() {
     let mut w = World::new(0);
     w.advance(5);
     let before = w.parties()[10].endpoints();
-    assert_eq!(w.stats().repelled, 1);
+    assert_eq!(w.stats().repelled, 2);
     assert_eq!(before, (2, 3));
     assert_eq!(w.parties()[2].cargo(), 6);
     w.advance(6);
@@ -148,4 +148,62 @@ fn legacy_save_starts_with_unused_stops() {
     let mut json = serde_json::to_value(&w).unwrap();
     json.as_object_mut().unwrap().remove("visited");
     assert_eq!(Some(w), World::restore(&serde_json::to_vec(&json).unwrap()));
+}
+
+#[test]
+fn ncr_shipments_feed_patrols_at_departure() {
+    // Primm starts empty, a supply convoy is one step away. The patrol
+    // arrives too, then consumes one unit before leaving for the Outpost.
+    let mut seed = serde_json::to_value(World::new(0)).unwrap();
+    seed["stock"][1] = 0.into();
+    for id in [1, 6] {
+        let p = &mut seed["parties"][id];
+        p["road"] = 1.into();
+        p["reverse"] = true.into();
+        p["progress"] = 9.into();
+    }
+    for cargo in [0, 6] {
+        seed["parties"][1]["cargo"] = cargo.into();
+        let mut w = World::restore(&serde_json::to_vec(&seed).unwrap()).unwrap();
+        w.advance(2);
+        assert_eq!(w.parties()[6].endpoints(), (1, 2));
+        assert_eq!(w.stock()[1], if cargo > 0 { 5 } else { 0 });
+        assert_eq!(serde_json::to_value(&w).unwrap()["short"][0], cargo == 0);
+        assert_eq!(World::restore(&w.snapshot()), Some(w));
+    }
+}
+
+#[test]
+fn patrols_are_held_once_and_contracts_rejoin_without_teleporting() {
+    use alife_fnv::map::contract;
+    for (id, lane) in [(1, 1), (3, 5), (6, 1), (7, 5), (8, 4)] {
+        for mut town in 0..TOWNS.len() {
+            let mut joined = false;
+            for _ in 0..TOWNS.len() {
+                let road = contract(id, town).unwrap();
+                let (a, b, _) = ROADS[road];
+                assert!(town == a || town == b);
+                if lane == road {
+                    joined = true;
+                    break;
+                }
+                town = if a == town { b } else { a };
+            }
+            assert!(joined);
+        }
+    }
+    let mut w = World::new(0);
+    let p = w.parties()[8];
+    assert!(w.begin_stop(8));
+    assert!(!w.begin_stop(8));
+    assert!(!w.begin_stop(usize::MAX));
+    w.advance_with_stop(6, Some(8));
+    assert_eq!(w.parties()[8], p);
+    assert_eq!(World::restore(&w.snapshot()), Some(w.clone()));
+    w.advance(18);
+    w.advance(23);
+    assert!(w.can_stop(8));
+    let opposite = w.parties()[8].heading();
+    let heading = p.heading();
+    assert!(heading[0] * opposite[0] + heading[1] * opposite[1] < -0.999);
 }

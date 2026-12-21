@@ -1,5 +1,6 @@
 //! Deterministic strategic simulation. Only the Wasm adapter calls NVForever.
 pub mod map;
+pub use map::Formation;
 use map::{center, ROADS, TOWNS};
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +63,14 @@ impl Party {
             self.progress
         }
     }
+    pub fn heading(&self) -> [f32; 2] {
+        let (from, to) = self.endpoints();
+        let [ax, ay] = center(from);
+        let [bx, by] = center(to);
+        let len = (bx - ax).hypot(by - ay);
+        [(bx - ax) / len, (by - ay) / len]
+    }
+
     /// Fractional motion is display-only. Arrivals spend a step at the hub.
     pub fn position(&self, fraction: f32) -> [f32; 2] {
         let (from, to) = self.endpoints();
@@ -91,6 +100,10 @@ pub struct World {
     // A single roadside stop per caravan leg. Older saves have none.
     #[serde(default)]
     visited: [bool; 6],
+    #[serde(default)]
+    patrol_seen: [bool; 3],
+    #[serde(default)]
+    short: [bool; 2],
 }
 
 impl World {
@@ -111,13 +124,15 @@ impl World {
                 Party::new(Caravan, 6, false, LOAD),
                 Party::new(Patrol, 2, false, 0),
                 Party::new(Patrol, 5, false, 0),
-                Party::new(Patrol, 9, true, 0),
+                Party::new(Patrol, 4, false, 0),
                 Party::new(Raider, 0, true, 0),
                 Party::new(Raider, 2, true, 0),
                 Party::new(Raider, 4, false, 0),
             ],
             stats: Stats::default(),
             visited: [false; 6],
+            patrol_seen: [false; 3],
+            short: [false; 2],
         }
     }
     pub fn cursor(&self) -> u64 {
@@ -169,7 +184,7 @@ impl World {
     }
 
     pub fn can_stop(&self, id: usize) -> bool {
-        self.visited.get(id) == Some(&false)
+        self.visited.iter().chain(&self.patrol_seen).nth(id) == Some(&false)
             && self.parties[id].progress < ROADS[self.parties[id].road].2
     }
 
@@ -177,7 +192,11 @@ impl World {
         if !self.can_stop(id) {
             return false;
         }
-        self.visited[id] = true;
+        if id < 6 {
+            self.visited[id] = true;
+        } else {
+            self.patrol_seen[id - 6] = true;
+        }
         true
     }
 
@@ -191,7 +210,7 @@ impl World {
     }
 
     pub fn advance_with_stop(&mut self, target: u64, stop: Option<usize>) -> u64 {
-        let stop = stop.filter(|&i| i < self.visited.len());
+        let stop = stop.filter(|&i| i < 9);
         let count = target.saturating_sub(self.cursor).min(MAX_STEPS);
         for _ in 0..count {
             self.cursor += 1;
@@ -271,6 +290,7 @@ impl World {
                 next = r;
             }
         }
+        next = map::contract(id, town).unwrap_or(next);
         let p = &mut self.parties[id];
         p.road = next;
         p.reverse = ROADS[next].1 == town;
@@ -283,7 +303,21 @@ impl World {
                 p.cargo += amount;
                 self.traffic[next] = (self.traffic[next] + 3).min(10);
             }
-            Role::Patrol => self.risk[next] = self.risk[next].saturating_sub(2),
+            Role::Patrol => {
+                self.patrol_seen[id - 6] = false;
+                if let Some(short) = self.short.get_mut(id - 6) {
+                    *short = self.stock[town] == 0;
+                    if !*short {
+                        self.stock[town] -= 1;
+                    }
+                }
+                let reduction = if self.short.get(id - 6) == Some(&true) {
+                    0
+                } else {
+                    2
+                };
+                self.risk[next] = self.risk[next].saturating_sub(reduction);
+            }
             Role::Raider => self.risk[next] = (self.risk[next] + 1).min(10),
         }
     }
@@ -298,11 +332,12 @@ impl World {
             let close =
                 |p: &Party| p.road == raider.road && p.offset().abs_diff(raider.offset()) <= 1;
             let risk = &mut self.risk[raider.road];
-            if self
-                .parties
-                .iter()
-                .any(|p| close(p) && p.role == Role::Patrol)
-            {
+            if self.parties.iter().enumerate().any(|(i, p)| {
+                Some(i) != stop
+                    && p.role == Role::Patrol
+                    && close(p)
+                    && self.short.get(i - 6) != Some(&true)
+            }) {
                 self.stats.repelled = self.stats.repelled.saturating_add(1);
                 *risk = risk.saturating_sub(3);
                 let p = &mut self.parties[id];

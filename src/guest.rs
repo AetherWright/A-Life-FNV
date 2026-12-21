@@ -27,6 +27,8 @@ struct Session {
 }
 
 thread_local! {
+    static BUY_ID: Cell<u32> = const { Cell::new(0) };
+    static PASS_ID: Cell<u32> = const { Cell::new(0) };
     static MEET_ID: Cell<u32> = const { Cell::new(0) };
     static TRADE_ID: Cell<u32> = const { Cell::new(0) };
     static TALK_ID: Cell<u32> = const { Cell::new(0) };
@@ -88,6 +90,30 @@ impl CodeModV03 for Mojave {
             )
             .map_err(|e| e.message)?,
         );
+        PASS_ID.set(
+            script::register(
+                "ALife_Pass",
+                &[script::Param {
+                    name: "party".into(),
+                    kind: script::ParamType::Int,
+                    optional: false,
+                }],
+                script::ParamType::Text,
+            )
+            .map_err(|e| e.message)?,
+        );
+        BUY_ID.set(
+            script::register(
+                "ALife_Buy",
+                &[script::Param {
+                    name: "item".into(),
+                    kind: script::ParamType::Int,
+                    optional: false,
+                }],
+                script::ParamType::Text,
+            )
+            .map_err(|e| e.message)?,
+        );
         END_ID.set(
             script::register("ALife_End", &[], script::ParamType::Text).map_err(|e| e.message)?,
         );
@@ -119,7 +145,7 @@ impl CodeModV03 for Mojave {
         if let EventV02::CustomActivate(e) = event {
             if e.actor == nvforever_codemod::refs::player() {
                 SESSION.with_borrow_mut(|s| {
-                    s.road.request_trade(Some(e.target), false);
+                    s.road.request_trade(Some(e.target), true);
                 });
             }
         }
@@ -138,22 +164,34 @@ impl CodeModV03 for Mojave {
     }
 
     fn on_dialogue_choice(event: DialogueChoiceEvent) -> DialogueResponse {
-        SESSION.with_borrow_mut(|s| s.road.dialogue(s.world.as_ref(), event))
+        SESSION.with_borrow_mut(|s| {
+            let response = s.road.dialogue(s.world.as_mut(), event);
+            s.save();
+            response
+        })
     }
 
     fn call_function(id: u32, args: &[Value], _: &CallCtx) -> Result<Value, String> {
+        if id == BUY_ID.get() {
+            let item = args.first().and_then(Value::as_int).unwrap_or(-1);
+            return Ok(Value::Text(SESSION.with_borrow_mut(|s| {
+                let result = s.road.buy(s.world.as_mut(), item);
+                s.save();
+                result
+            })));
+        }
         if id == TRADE_ID.get() || id == TALK_ID.get() {
             return Ok(Value::Text(SESSION.with_borrow_mut(|s| {
                 s.road.request_trade(None, id == TALK_ID.get())
             })));
         }
-        if id == MEET_ID.get() {
+        if id == MEET_ID.get() || id == PASS_ID.get() {
             let index = args.first().and_then(Value::as_int).unwrap_or(-1) as usize;
             return SESSION.with_borrow_mut(|s| {
                 let Some(w) = &s.world else {
                     return Ok(Value::Text(s.status()));
                 };
-                Ok(Value::Text(s.road.meet(index, w)))
+                Ok(Value::Text(s.road.meet(index, w, id == PASS_ID.get())))
             });
         }
         if id == END_ID.get() {
@@ -173,8 +211,10 @@ impl CodeModV03 for Mojave {
                     return Ok(Value::Text("Use ALife_Track 0 through 11".into()));
                 };
                 let (from,to) = p.endpoints();
-                Ok(Value::Text(format!("{:?} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{}",
-                    p.role, TOWNS[from].0, TOWNS[to].0, p.progress, ROADS[p.road].2,
+                let i = index.unwrap();
+                let supply = if (6..8).contains(&i) && w.short[i-6] { " | short of supplies" } else { "" };
+                Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{}",
+                    Formation::of(i).label(), p.role, TOWNS[from].0, TOWNS[to].0, p.progress, ROADS[p.road].2,
                     p.cargo,w.risk[p.road],w.stock[to],CAP)))
             });
         }
@@ -273,7 +313,7 @@ impl Session {
         let before = self
             .road
             .id()
-            .map(|i| (i, w.visited[i], w.parties[i].cargo));
+            .map(|i| (i, w.can_stop(i), w.parties[i].cargo));
         self.road.tick(w, &agents);
         let mut active = 0;
         let mut error = None;
@@ -283,6 +323,9 @@ impl Session {
             }
             let key = format!("mojave-{id:02}");
             let [x, y] = p.position(fraction);
+            if self.road.suppress(id, [x, y], w.can_stop(id)) {
+                continue;
+            }
             let z = spatial_query::sample_terrain_height(x, y)
                 .filter(|z| z.is_finite())
                 .unwrap_or(8370.);
@@ -342,7 +385,7 @@ impl Session {
         let after = self
             .road
             .id()
-            .map(|i| (i, w.visited[i], w.parties[i].cargo));
+            .map(|i| (i, w.can_stop(i), w.parties[i].cargo));
         if first || changed || before != after {
             self.save();
         }

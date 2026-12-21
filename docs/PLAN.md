@@ -59,6 +59,24 @@ The live report of “locating party” followed by a timeout pinned the failure
 - Apply a temporary confidence override of 4 to each owned NPC. Leave aggression alone. On an external hit, killing blow or combat start involving a member, release passive orders and issue attack orders to the survivors, including those already in combat. Also request native StartCombat for observed survivors. Release the attack orders after ten checks or when the enemy is gone. Resume guard duties after combat. Clear the confidence layer on cleanup.
 - Regression tests hold both NPCs out of spatial results beyond the old timeout, then exercise activation, both console commands, dialogue choices, attack orders, single-member detection, missing inventory, fatal events and cleanup. The 100-stop loop checks that the test host retains no stale confidence layers or encounter handles. A registered shop can still fail to appear if the engine rejects deferred placement. Use `ALife_End` to retire a stranded stop. Live UI and combat remain open checks.
 
+## 0.3.0 supply runs and passing patrols
+
+The live 0.2.2 test confirmed that the menu opened and both NPCs fought. The merchant showed no wares, the corpse still offered Trade, and both NPCs showed as aliases on a second run.
+
+### Where the stock goes
+
+The [vendor bridge](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p2c1.rs#L1348-L1426) attempts to seed inventory on the physical merchant. The [barter menu](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/menu.rs#L488-L517) separately filters rows through [service flags](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-game/src/services.rs#L130-L145). The template lookup can return no static record for a runtime clone, yielding zero services. The NVForever log entries containing “sells” and “holds back” would distinguish filtering from missing items on a live installation.
+
+The [supply ledger](../src/guest/roadside/supplies.rs) keeps shipment water and medical supplies separate from pocket barter. It verifies the cap debit and item gain, attempts a refund on failed delivery and decrements cargo only for successful water purchases. A repeated visit on that leg cannot refill stock. On death, release the activation prompt, dialogue tree and vendor in reverse order and cancel pending requests. Attempt to unpack the remaining stock and receipts once a matching world ID appears. GetCrosshairRef is another candidate source, checked against the two private bases before use. An alias alone cannot receive direct inventory writes.
+
+### Patrols and logistics
+
+The [contract map](../src/map.rs) assigns slots to supply corridors. Each NCR patrol checks the same town inventory that receives shipments. Shortages reduce protection for the current leg and survive save/load. Existing parties complete their current leg and take connected roads to join assigned lanes. Two optional arrays preserve patrol visit and shortage flags in the v1 schema.
+
+Use the [upstream battle fixture](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/tools/stress/stress/battle.py) actor editor IDs with runtime type checks. Clone leaders and escorts separately. Assign NCRFactionNV or VCaesarsLegionFaction to the copies. Faction relations, disguises and crime consequences belong to the host. No placed reference is recruited.
+
+On natural approach or an explicit passage, compute the current leg's unit direction, sample local terrain and use [MoveTo and Follow](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-ai/src/carry.rs#L4798-L4819). Keep encounter and projection mutually exclusive. Trade pauses the leader and resumes the same destination. Combat takes precedence. The host can reject or stall a path, so a bounded lifetime returns the party to strategic simulation. There is still one live pair at a time. The acceptance tests below for continuous navigation, larger groups and multiplayer remain future work.
+
 ## Implementation sequence
 
 ### 1. Make one road believable
@@ -92,7 +110,7 @@ Add supply categories, faction-controlled depots, finite reinforcements, wounded
 
 ## In-game acceptance tests
 
-The 0.1.0 build was reported working by the player. The detailed checks below and the revised 0.2.2 encounter test still need a live installation.
+The 0.1.0 build was reported working by the player. The detailed checks below and the revised 0.3.0 encounter test still need a live installation.
 
 | Scenario | What to check |
 | --- | --- |

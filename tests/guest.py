@@ -45,6 +45,8 @@ def update(handle, pos, route, speed, payload):
 def script(name, params, result):
     if name in ("ALife_Trade","ALife_Talk"):
         return 11 if name == "ALife_Trade" else 12
+    if name in ("ALife_Pass", "ALife_Buy"):
+        return 13 if name == "ALife_Pass" else 14
     if name == "ALife_Meet":
         assert len(params) == 1 and params[0].kind == "int"
         return 9
@@ -73,8 +75,9 @@ calls = {
     "write": print,
     "get": saved.get,
     "set": saved.__setitem__,
-    "remove": remove,
+
     **road.imports(),
+    "remove": lambda *args: remove(*args) if len(args)==1 else road.remove(*args),
     "time-scale": lambda: 30.0,
     "game-days-passed": lambda: days,
     "in-menu-mode": lambda: menu,
@@ -140,7 +143,7 @@ for _ in range(11):
     event("tick", 0.5)
 end = saved["mojave"]
 assert json.loads(end)["cursor"] == 144
-assert json.loads(end)["stats"] == {"delivered": 154, "stolen": 33, "repelled": 18}
+assert json.loads(end)["stats"] == {"delivered": 141, "stolen": 27, "repelled": 15}
 ctx = record(calling_ref=None, self_ref=None, unit="console")
 status = invoke("call-function", 7, [], ctx)
 print(status)
@@ -206,7 +209,7 @@ wagon().state = "materialized-online"
 road.visible = False
 tick(18)
 assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
-assert "0.2.2" in status_text() and "trader alias escort alias" in status_text()
+assert "0.3.0" in status_text() and "trader alias escort alias" in status_text()
 assert road.confidence == dict.fromkeys(road.actors, 4)
 guard = next(a for a in road.actors if a != road.trader)
 alias = road.aliases[road.trader]
@@ -216,7 +219,30 @@ tick()
 assert not road.opened
 activate(alias)
 tick()
-assert road.opened == [road.trader] and "barter requested" in status_text()
+assert road.talked == [road.trader] and "dialogue requested" in status_text()
+assert not road.opened
+road.talked.clear()
+# Direct purchases work while the native merchant inventory is unreadable.
+water, stim = 0x151A3, 0x15169
+assert water not in road.stock and {305,306} <= road.stock.keys()
+assert "Bought" in talk(alias,"water").text
+assert road.bag == {15:490,water:1}
+assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 5
+road.fail = "grant"
+assert "failed" in talk(alias,"water").text
+assert road.bag == {15:490,water:1}
+road.fail = None
+road.bag[15] = 34
+assert "need" in talk(alias,"stim").text
+assert road.bag[15] == 34
+road.bag[15] = 490
+assert "Bought" in invoke("call-function",14,[Variant("int",1)],ctx).payload
+assert road.bag == {15:455,water:1,stim:1}
+assert "trader alias escort alias" in status_text()
+assert "paused" in status_text()
+moves = len(road.moves)
+tick(24)
+assert len(road.moves) == moves+1 and "pass" in status_text()
 invoke("call-function", 12, [], ctx)
 tick()
 assert road.talked == [road.trader]
@@ -226,7 +252,7 @@ assert talk(alias, "trade").close
 tick()
 invoke("call-function", 11, [], ctx)
 tick()
-assert road.opened == [road.trader]*3
+assert road.opened == [road.trader]*2
 road.opened.clear()
 road.player.x += 800.
 invoke("call-function", 11, [], ctx)
@@ -238,6 +264,8 @@ hit(alias, road.aliases[guard])
 hit(alias, None)
 assert not road.attacks
 hit(alias, 20)
+balance = road.bag.copy()
+assert "combat" in talk(alias,"water").text and balance==road.bag
 assert road.attacks == [(road.trader, 20), (guard, 20)] and not road.fights
 hit(guard, 20)
 assert len(road.attacks) == 2 and "escort live" in status_text()
@@ -250,8 +278,19 @@ assert len(road.resources) == 10
 road.stock[0x151A3] = 0
 event("load-3d", road.trader)
 tick()
-assert "cargo unverified" in status_text()
-assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 6
+assert "cargo 5 water 2 stims" in status_text()
+assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 5
+# Kill between activation and tick. Keep the corpse, retire all UI immediately.
+activate(alias)
+old_talk = list(road.talked)
+event("death",record(actor=road.trader,killer=None))
+assert not any(k in ("activator-prompt","dialogue-tree","vendor") for k,_ in road.resources.values())
+assert road.stock[water] == 5 and road.stock[stim] == 3 and road.stock[15] == 45
+assert talk(alias,"water").close
+event("death",record(actor=road.trader,killer=None))
+tick()
+assert road.stock[water] == 5 and len(road.actors) == 2
+assert road.talked == old_talk and not road.opened
 event("new-game")
 assert not road.confidence and not road.resources
 
@@ -297,12 +336,12 @@ road.ref_visible = True
 wagon().state = "materialized-online"
 tick(3)
 assert "trader live escort live" in status_text()
-assert "cargo tracked" in status_text()
+assert "cargo 6 water" in status_text()
 activate(road.trader)
 tick()
-assert road.opened == [road.trader]
-road.opened.clear()
-road.stock[0x151A3] -= 2
+assert road.talked[-1] == road.trader
+assert "Bought" in talk(road.trader,"water").text
+assert "Bought" in talk(road.trader,"water").text
 event("before-save")
 assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 4
 guard = next(a for a in road.actors if a != road.trader)
@@ -322,7 +361,11 @@ tick()
 assert len(road.actors) == 2
 road.combat.clear()
 tick()
-assert len(agents) == 12 and not road.actors and len(road.resources) == 3
+assert len(agents) == 11 and not road.actors and len(road.resources) == 3
+road.player.x += 6400.
+tick()
+assert len(agents) == 12
+road.player.x -= 6400.
 assert "Choose" in meet()
 event("game-loaded")
 assert not road.resources
@@ -363,6 +406,53 @@ for failure in ("guard", "dialogue", None):
 
 event("game-loaded")
 assert not road.resources
+# Death with no world reference must release the prompt immediately.
+event("new-game")
+tick()
+road.visible = False
+wagon().state = "materialized-online"
+tick(2)
+alias = road.aliases[road.trader]
+event("death", record(actor=alias,killer=None))
+assert not any(k in ("activator-prompt","dialogue-tree","vendor") for k,_ in road.resources.values())
+assert water not in road.stock
+road.look = road.trader
+tick(5)
+assert road.stock[water] == 6
+road.look = None
+road.visible = True
+event("game-loaded")
+
+# Test a passage for each formation. A path goes across the player's
+# location and the two private bases carry the same real faction.
+for party, faction in [(1,301),(6,301),(7,301),(8,302)]:
+    event("new-game")
+    tick()
+    assert "queued" in invoke("call-function",13,[Variant("int",party)],ctx).payload
+    tick()
+    agent = next(a for a in agents.values() if getattr(a,"agent-key")==f"mojave-{party:02}")
+    agent.state="materialized-online"
+    tick(2)
+    assert len(road.actors)==2 and len(agents)==11
+    assert all(road.bases[b].factions[0].faction == faction for b in road.actors.values())
+    leader,dest = road.moves[-1]
+    start_pos = road.starts[leader]
+    dx,dy = start_pos.x-road.player.x,start_pos.y-road.player.y
+    assert dx*(dest.x-road.player.x)+dy*(dest.y-road.player.y) < 0
+    if party >= 6:
+        assert "No living trader" in invoke("call-function",11,[],ctx).payload
+        assert not any(k=="vendor" for k,_ in road.resources.values())
+        assert "patrol" in status_text()
+    else:
+        assert "NCR supply" in status_text()
+        for i in range(6):
+            assert "Bought" in talk(road.trader,"water").text
+        before = road.bag.copy()
+        assert "Out of" in talk(road.trader,"water").text and before==road.bag
+    tick(152)
+    assert not road.actors and not road.confidence and len(agents)==12
+event("game-loaded")
+assert not road.resources
 # Reuse the same definitions across many stops. No ended actor or order
 # may survive, and no stale dialogue may reach a subsequent trader.
 event("new-game")
@@ -381,11 +471,11 @@ for cycle in range(100):
     agent = next(a for a in agents.values() if getattr(a, "agent-key") == f"mojave-{party:02}")
     agent.state = "materialized-online"
     tick(2)
-    assert len(road.actors) == 2 and len(road.resources) == 10
+    assert len(road.actors) == 2 and len(road.resources) == len(road.bases) + 7
     assert talk(old_trader, "trade").close and not road.opened
     invoke("call-function", 10, [], ctx)
     tick()
-    assert len(agents) == 12 and len(road.resources) == 3
+    assert len(agents) == 12 and len(road.resources) == len(road.bases) <= 5
     assert not road.actors and not road.aliases and not road.confidence
 event("game-loaded")
 assert not road.resources and not road.bases

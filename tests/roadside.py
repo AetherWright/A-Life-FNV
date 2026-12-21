@@ -26,6 +26,13 @@ class Road:
         self.dead = set()
         self.combat = set()
         self.stock = {}
+        self.bag = {15: 500}
+        self.moves = []
+        self.starts = {}
+        self.look = None
+        self.named = {"NCRFactionNV": 301,"VCaesarsLegionFaction": 302,
+                      "LvlNCRTrooper": 303,"LvlLegionRaiderMelee": 304,
+                      "Ammo9mm": 305, "Ammo556mm": 306}
         self.opened = []
         self.talked = []
         self.fights = []
@@ -57,6 +64,7 @@ class Road:
         if self.fail == "guard" and self.actors:
             return Variant("err", record(code="failed", message="guard rejected"))
         live = 0xFF000000 + self.serial
+        self.starts[live] = spec.position
         self.actors[live] = spec.base
         self.aliases[live] = live + 0x1000
         handle = self.resource("world-reference", live)
@@ -94,7 +102,7 @@ class Road:
 
     def prompt(self, target, name, verb):
         assert target == Variant("world-ref", self.aliases[self.trader])
-        assert name == "Road Trader" and verb == "Trade"
+        assert name in ("Road Trader","NCR Quartermaster") and verb == "Trade"
         return Variant("ok", self.resource("activator-prompt"))
 
     def vendor(self, spec):
@@ -106,15 +114,45 @@ class Road:
 
     def dialogue(self, target, node, greeting, choices):
         assert target == Variant("actor-ref", self.aliases[self.trader])
-        assert node == "alife_stop" and len(choices) == 3
+        assert node == "alife_stop" and len(choices) == 5
         if self.fail == "dialogue":
             return Variant("err", record(code="failed", message="dialogue rejected"))
         return Variant("ok", self.resource("dialogue-tree"))
 
+    def move(self, actor, dest, speed):
+        assert speed == "walk"
+        self.moves.append((self.resolve_alias(actor), dest))
+        return self.order(actor)
+
+    def call(self, name, ref, args):
+        assert name == "GetCrosshairRef"
+        return Variant("form", self.look) if self.look else Variant("none")
+
+    def count(self, holder, item):
+        assert self.live(holder) in (20, self.trader)
+        return (self.bag if holder == 20 else self.stock).get(item,0)
+
+    def add(self, holder, item, n, silent):
+        if self.fail == "grant" and item != 15:
+            return record(code="failed",message="grant failed")
+        bag = self.bag if holder == 20 else self.stock
+        bag[item] = self.count(holder,item) + n
+
+    def remove(self, holder, item, n, silent):
+        assert holder == 20 and item == 15 and self.bag[15] >= n
+        self.bag[15] -= n
+
     def imports(self):
         return {
             "resolve": lambda plugin, local: local,
-            "form-type": lambda f: "NPC_" if f in (0x15C4DA, 0xED4D1) else "ALCH",
+            "by-editor-id": self.named.get,
+            "form-type": lambda f: ("NPC_" if f in (0x15C4DA, 0xED4D1,303,304)
+                                    else "FACT" if f in (301,302)
+                                    else "AMMO" if f in (305,306) else "ALCH"),
+            "order-move-to": self.move,
+            "call": self.call,
+            "add": self.add,
+            "remove": self.remove,
             "player": lambda: 20,
             "position": lambda ref: Variant("ok", self.player),
             "cell": lambda ref: self.cell if ref == 20 else 102,
@@ -141,5 +179,5 @@ class Road:
             "register-dialogue-root": self.dialogue,
             "release-handle": self.release,
             "open-barter": lambda actor: self.opened.append(self.resolve_alias(actor)),
-            "count": lambda ref, item: self.stock.get(item, 0) if self.live(ref) == self.trader else 0,
+            "count": self.count,
         }
