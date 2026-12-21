@@ -1,5 +1,6 @@
 //! NVForever 0.3 gameplay guest. All sim handles belong to this session only.
 mod roadside;
+mod shops;
 use super::*;
 use nvforever_codemod::{
     events, export_codemod_v03, game_time, log, script, storage,
@@ -12,6 +13,7 @@ use nvforever_codemod::{
 };
 use std::cell::{Cell, RefCell};
 
+const STREAM_IN: f32 = 3200.;
 const KEY: &str = "mojave";
 const WASTELAND_NV: u32 = 0x000D_A726;
 
@@ -24,9 +26,12 @@ struct Session {
     retry: f32,
     active: usize,
     road: roadside::Roadside,
+    shops: shops::Shops,
 }
 
 thread_local! {
+    static SHOPS_ID: Cell<u32> = const { Cell::new(0) };
+    static DELIVERIES_ID: Cell<u32> = const { Cell::new(0) };
     static BUY_ID: Cell<u32> = const { Cell::new(0) };
     static PASS_ID: Cell<u32> = const { Cell::new(0) };
     static MEET_ID: Cell<u32> = const { Cell::new(0) };
@@ -114,6 +119,22 @@ impl CodeModV03 for Mojave {
             )
             .map_err(|e| e.message)?,
         );
+        SHOPS_ID.set(
+            script::register(
+                "ALife_Shops",
+                &[script::Param {
+                    name: "enabled".into(),
+                    kind: script::ParamType::Int,
+                    optional: false,
+                }],
+                script::ParamType::Text,
+            )
+            .map_err(|e| e.message)?,
+        );
+        DELIVERIES_ID.set(
+            script::register("ALife_Deliveries", &[], script::ParamType::Text)
+                .map_err(|e| e.message)?,
+        );
         END_ID.set(
             script::register("ALife_End", &[], script::ParamType::Text).map_err(|e| e.message)?,
         );
@@ -153,7 +174,11 @@ impl CodeModV03 for Mojave {
 
     fn on_event_v03(event: EventV03) {
         let (action, agent) = match event {
-            EventV03::SimAgentMaterialized(a) => ("nearby", a),
+            EventV03::SimAgentMaterialized(a) => {
+                // Check the online snapshot on the next gameplay frame.
+                SESSION.with_borrow_mut(|s| s.elapsed = 0.5);
+                ("nearby", a)
+            }
             EventV03::SimAgentDematerialized(a) => ("off-screen", a),
             _ => return,
         };
@@ -172,6 +197,31 @@ impl CodeModV03 for Mojave {
     }
 
     fn call_function(id: u32, args: &[Value], _: &CallCtx) -> Result<Value, String> {
+        if id == SHOPS_ID.get() || id == DELIVERIES_ID.get() {
+            return SESSION.with_borrow_mut(|s| {
+                if id == SHOPS_ID.get() {
+                    let Some(w) = s.world.as_mut() else {
+                        return Ok(Value::Text(s.status()));
+                    };
+                    let Some(enabled @ (0 | 1)) = args.first().and_then(Value::as_int) else {
+                        return Ok(Value::Text(
+                            "Use ALife_Shops 1 to enable or 0 to disable".into(),
+                        ));
+                    };
+                    w.retail.enabled = enabled == 1;
+                    if !w.retail.enabled {
+                        w.retail.due = [0; 4];
+                    }
+                    s.save();
+                }
+                Ok(Value::Text(
+                    s.world
+                        .as_ref()
+                        .map(|w| s.shops.report(w))
+                        .unwrap_or_else(|| s.status()),
+                ))
+            });
+        }
         if id == BUY_ID.get() {
             let item = args.first().and_then(Value::as_int).unwrap_or(-1);
             return Ok(Value::Text(SESSION.with_borrow_mut(|s| {
@@ -301,9 +351,10 @@ impl Session {
         if w.advance_with_stop(now, self.road.id()) != 0 {
             return;
         }
+        let dispatched = self.shops.dispatch(w);
         self.elapsed += dt.max(0.0);
         self.retry = (self.retry - dt.max(0.0)).max(0.0);
-        if !first && !changed && self.elapsed < 0.5 {
+        if !first && !changed && !dispatched && self.elapsed < 0.5 {
             return;
         }
         self.elapsed = 0.0;
@@ -358,7 +409,7 @@ impl Session {
                     pos,
                     route: route.to_vec(),
                     speed,
-                    stream_in_radius: 4096.,
+                    stream_in_radius: STREAM_IN,
                     stream_out_radius: 5120.,
                     tick_interval_secs: 60.,
                     faction_id: None,
@@ -386,7 +437,7 @@ impl Session {
             .road
             .id()
             .map(|i| (i, w.can_stop(i), w.parties[i].cargo));
-        if first || changed || before != after {
+        if first || changed || dispatched || before != after {
             self.save();
         }
         if first {

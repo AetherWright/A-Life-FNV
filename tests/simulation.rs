@@ -147,6 +147,7 @@ fn legacy_save_starts_with_unused_stops() {
     let w = World::new(23);
     let mut json = serde_json::to_value(&w).unwrap();
     json.as_object_mut().unwrap().remove("visited");
+    json.as_object_mut().unwrap().remove("retail");
     assert_eq!(Some(w), World::restore(&serde_json::to_vec(&json).unwrap()));
 }
 

@@ -43,6 +43,8 @@ def update(handle, pos, route, speed, payload):
 
 
 def script(name, params, result):
+    if name in ("ALife_Shops","ALife_Deliveries"):
+        return 15 if name=="ALife_Shops" else 16
     if name in ("ALife_Trade","ALife_Talk"):
         return 11 if name == "ALife_Trade" else 12
     if name in ("ALife_Pass", "ALife_Buy"):
@@ -209,7 +211,7 @@ wagon().state = "materialized-online"
 road.visible = False
 tick(18)
 assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
-assert "0.3.0" in status_text() and "trader alias escort alias" in status_text()
+assert "0.4.0" in status_text() and "trader alias escort alias" in status_text()
 assert road.confidence == dict.fromkeys(road.actors, 4)
 guard = next(a for a in road.actors if a != road.trader)
 alias = road.aliases[road.trader]
@@ -278,7 +280,8 @@ assert len(road.resources) == 10
 road.stock[0x151A3] = 0
 event("load-3d", road.trader)
 tick()
-assert "cargo 5 water 2 stims" in status_text()
+assert "cargo 5 water 2 stims (carried)" in status_text()
+assert road.stock[water]==5 and road.stock[stim]==3 and road.stock[15]==45
 assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 5
 # Kill between activation and tick. Keep the corpse, retire all UI immediately.
 activate(alias)
@@ -337,6 +340,13 @@ wagon().state = "materialized-online"
 tick(3)
 assert "trader live escort live" in status_text()
 assert "cargo 6 water" in status_text()
+assert road.stock[water]==6 and road.stock[stim]==4
+for failure in ("grant","debit"):
+    before = (road.stock.copy(),road.bag.copy())
+    road.fail=failure
+    assert "Bought" not in talk(road.trader,"water").text
+    assert (road.stock,road.bag)==before
+road.fail=None
 activate(road.trader)
 tick()
 assert road.talked[-1] == road.trader
@@ -344,6 +354,7 @@ assert "Bought" in talk(road.trader,"water").text
 assert "Bought" in talk(road.trader,"water").text
 event("before-save")
 assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 4
+assert road.stock[water]==4 and road.stock[15]==20
 guard = next(a for a in road.actors if a != road.trader)
 hit(road.trader, guard)
 assert not road.fights and not road.attacks
@@ -423,6 +434,55 @@ road.look = None
 road.visible = True
 event("game-loaded")
 
+# An accepted write without an inventory delta must retain the fallback.
+event("new-game")
+tick()
+road.fail = "noop"
+wagon().state = "materialized-online"
+tick(3)
+assert "cargo 6 water 3 stims (partial)" in status_text()
+assert road.stock.get(water, 0) == 0 and road.stock[stim] == 4
+road.fail = None
+assert "Bought" in talk(road.trader, "water").text
+event("death", record(actor=road.trader, killer=None))
+tick(2)
+assert road.stock[water] == 5 and road.stock[stim] == 4
+event("game-loaded")
+
+# Natural crossing from an adjacent exterior cell. A streaming event wakes
+# the next ordinary frame. The physics queries see only bystanders.
+event("new-game")
+tick()
+road.visible = False
+road.buffered = 102
+road.probe = True
+assert getattr(wagon(),"stream-in-radius")==3200.
+wagon().state = "materialized-online"
+wagon().pos = record(x=road.player.x,y=road.player.y+2860.,z=8370.)
+invoke("on-event-v03",Variant("sim-agent-materialized",wagon()))
+event("tick",0.016)
+assert len(road.actors)==2 and len(agents)==11
+tick()
+assert "trader live escort live" in status_text() and "(carried)" in status_text()
+assert road.stock[water]==6
+# Native purchases/theft are one-way deductions. Returning goods cannot
+# produce extra strategic stock. Death never unpacks the goods a second time.
+road.stock[water] -= 3
+road.stock[stim] -= 1
+tick(2)
+assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 3
+road.stock[water]+=1
+tick()
+assert "cargo 3 water 2 stims" in status_text()
+before=road.stock.copy()
+event("death",record(actor=road.trader,killer=None))
+tick(2)
+assert road.stock==before
+road.buffered=None
+road.probe=False
+road.visible=True
+event("game-loaded")
+
 # Test a passage for each formation. A path goes across the player's
 # location and the two private bases carry the same real faction.
 for party, faction in [(1,301),(6,301),(7,301),(8,302)]:
@@ -479,4 +539,50 @@ for cycle in range(100):
     assert not road.actors and not road.aliases and not road.confidence
 event("game-loaded")
 assert not road.resources and not road.bases
+# Four completed shipments. Merchants are opt-in and stock is drawn only
+# from successful arrivals. A failed delivery cannot re-run on the next frame.
+assert not road.writes
+event("new-game")
+tick()
+assert "Shops off" in invoke("call-function",16,[],ctx).payload
+assert "Shops on" in invoke("call-function",15,[Variant("int",1)],ctx).payload
+seed=json.loads(saved["mojave"])
+for i,(r,reverse,progress) in enumerate([(0,True,11),(1,True,9),(2,True,10),(5,True,23)]):
+    seed["parties"][i].update(road=r,reverse=reverse,progress=progress,cargo=5)
+seed["stock"]=[12]*8
+seed["cursor"]-=1
+def deliveries():
+    saved["mojave"]=json.dumps(seed).encode()
+    event("game-loaded")
+    tick(2)
+    return json.loads(saved["mojave"])
+shelves=list(road.shelves)
+road.shelves[shelves[0]][water]=7
+road.shelves[shelves[1]][water]=8
+result=deliveries()
+assert result["retail"]["sent"]==[1,0,2,2]
+assert [result["stock"][t] for t in (0,1,2,4)]==[18,16,17,14]
+assert all(b[100]==73 for b in road.shelves.values())
+assert road.writes==[(shelves[0],1),(shelves[2],2),(shelves[3],2)]
+road.writes.clear()
+event("game-loaded")
+tick(5)
+assert not road.writes
+assert "Shops off" in invoke("call-function",15,[Variant("int",0)],ctx).payload
+assert not json.loads(saved["mojave"])["retail"]["enabled"]
+for failure in ("foreign","missing","vendor"):
+    road.fail=failure
+    for b in road.shelves.values(): b[water]=0
+    result=deliveries()
+    assert result["retail"]["sent"]==[0]*4
+    assert result["retail"]["due"]==[0]*4
+    assert [result["stock"][t] for t in (0,1,2,4)]==[19,16,19,16]
+    if failure!="vendor": assert not road.writes
+    else: assert len(road.writes)==4
+    road.writes.clear()
+road.fail=None
+seed["parties"][0]["cargo"]=0
+road.dead.add(0x140DA9)
+result=deliveries()
+assert result["retail"]["sent"]==[0,2,0,2]
 print(f"Guest smoke test passed. Peak Wasmtime fuel per call = {max(fuel):,}")

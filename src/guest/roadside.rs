@@ -165,15 +165,31 @@ fn ground(player: Vec3, x: f32, y: f32) -> Option<Vec3> {
     (z.is_finite() && (player.z - z).abs() < 160. && same_grid(player, p)).then_some(p)
 }
 
-// Always place the pair in the player's exterior cell. A route crossing a
-// neighboring cell or a cliff is not evidence of a usable actor spawn.
+// A route can enter the streaming radius one cell before it reaches the
+// player. Resolve a buffered exterior cell and keep both members inside it.
+fn spawn_cell(here: Vec3, current: u32, anchor: Vec3) -> Option<u32> {
+    if same_grid(here, anchor) {
+        return Some(current);
+    }
+    let grid = |n: f32| Value::Int((n / 4096.).floor() as i32);
+    let args = [Value::Form(WASTELAND_NV), grid(anchor.x), grid(anchor.y)];
+    match script::call("GetExteriorCell", None, &args) {
+        Ok(Value::Form(cell)) if cell != 0 => Some(cell),
+        _ => None,
+    }
+}
+
 fn positions(player: Vec3, anchor: Vec3) -> Option<[Vec3; 2]> {
-    let mut trader = ground(player, anchor.x, anchor.y)?;
+    let reference = Vec3 {
+        z: player.z,
+        ..anchor
+    };
+    let mut trader = ground(reference, anchor.x, anchor.y)?;
     if distance(trader, player) < 180. {
         trader = rendezvous(player)?;
     }
     for (x, y) in [(104., 0.), (-104., 0.), (0., 104.), (0., -104.)] {
-        if let Some(guard) = ground(player, trader.x + x, trader.y + y) {
+        if let Some(guard) = ground(trader, trader.x + x, trader.y + y) {
             if (guard.z - trader.z).abs() < 48. && distance(guard, player) > 100. {
                 return Some([trader, guard]);
             }
@@ -292,6 +308,8 @@ struct Stop {
     feedback: String,
     orders: Resources,
     scan_delay: u8,
+    spawn_points: [Vec3; 2],
+    probes: u8,
     supplies: Supplies,
     activated: bool,
 }
@@ -344,8 +362,7 @@ impl Stop {
         if !Formation::of(self.id).merchant() {
             return Ok(());
         }
-        // The native barter panel only sells pocket goods. Never mirror
-        // sealed cargo there because aliases cannot report inventory changes.
+        // Seed personal goods. The shipment is added once upon binding.
         let mut stock = vec![VendorItem {
             item: t.stimpak,
             count: 1,
@@ -437,6 +454,30 @@ impl Stop {
         if Formation::of(self.id).merchant() {
             self.crosshair();
         }
+        // This script query uses the loaded cell index, independent of
+        // the physics snapshot. A nearby actor is only a candidate.
+        if self.probes > 0 {
+            self.probes -= 1;
+            for (i, p) in self.spawn_points.into_iter().enumerate() {
+                if [self.trader.live, self.guard.live][i].is_some() {
+                    continue;
+                }
+                let args = [
+                    Value::Number(p.x.into()),
+                    Value::Number(p.y.into()),
+                    Value::Number(p.z.into()),
+                    Value::Int(1),
+                    Value::Int(0),
+                    Value::Number(384.),
+                ];
+                if let Ok(Value::Form(id)) = script::call("FindClosestActor", None, &args) {
+                    self.observe(id);
+                }
+            }
+            if self.trader.live.is_some() && self.guard.live.is_some() {
+                return;
+            }
+        }
         if let Ok(ids) = spatial_query::actors_in_radius(self.pos, 2048., 48) {
             for id in ids {
                 self.observe(id);
@@ -463,7 +504,12 @@ impl Stop {
                 }
             }
         }
-        if refs::cell(player).ok() != Some(self.cell) {
+        if refs::cell(player).ok() != Some(self.cell)
+            && !matches!(
+                script::call("GetParentWorldspace", Some(player), &[]),
+                Ok(Value::Form(WASTELAND_NV))
+            )
+        {
             return f32::MAX;
         }
         refs::position(player)
@@ -532,11 +578,16 @@ impl Stop {
             self.close_shop();
             w.remaining_shipment(self.id, 0);
         } else if Formation::of(self.id).merchant() {
+            if let Some(id) = self.trader.live.filter(|&id| !refs::is_disabled(id)) {
+                self.supplies.load(id);
+                self.supplies.sync();
+            }
             w.remaining_shipment(self.id, self.supplies.water);
         }
     }
 
     fn buy(&mut self, w: &mut World, product: i32) -> String {
+        self.reconcile(w);
         let result = self
             .available(self.range())
             .and_then(|_| self.supplies.buy(product));
@@ -606,7 +657,7 @@ impl Stop {
         }
         Ok(fighting
             || self.last_enemy.is_some()
-            || (dist <= 3000. && !self.trader.live.is_some_and(refs::is_disabled)))
+            || (dist <= 4000. && !self.trader.live.is_some_and(refs::is_disabled)))
     }
 }
 
@@ -645,8 +696,10 @@ impl Roadside {
                 " | cargo lost".into()
             } else {
                 format!(
-                    " | cargo {} water {} stims",
-                    s.supplies.water, s.supplies.stims
+                    " | cargo {} water {} stims ({})",
+                    s.supplies.water,
+                    s.supplies.stims,
+                    s.supplies.mode()
                 )
             };
             return format!(
@@ -979,6 +1032,7 @@ impl Roadside {
                 id,
                 a,
                 positions(here, a.pos).ok_or("No safe ground for escort")?,
+                cell,
             ))
         } else {
             agents
@@ -986,7 +1040,7 @@ impl Roadside {
                 .filter(|a| online(a))
                 .filter_map(|a| {
                     let id = a.agent_key.strip_prefix("mojave-")?.parse().ok()?;
-                    if !w.can_stop(id) || distance(a.pos, here) > 1400. {
+                    if !w.can_stop(id) || distance(a.pos, here) > STREAM_IN + 256. {
                         return None;
                     }
                     let [x, y] = w.parties[id].position(0.);
@@ -999,11 +1053,12 @@ impl Roadside {
                     } else {
                         a.pos
                     };
-                    Some((id, a, positions(here, anchor)?))
+                    let points = positions(here, anchor)?;
+                    Some((id, a, points, spawn_cell(here, cell, points[0])?))
                 })
                 .min_by(|a, b| distance(here, a.1.pos).total_cmp(&distance(here, b.1.pos)))
         };
-        let Some((id, a, points)) = candidate else {
+        let Some((id, a, points, actor_cell)) = candidate else {
             return Ok(());
         };
         let goal = if self.request.is_none() || self.passing {
@@ -1020,8 +1075,8 @@ impl Roadside {
         }
         let t = &self.templates[&formation];
         let mut owned = Resources::default();
-        let trader = Member::spawn(&mut owned, t.bases[0], cell, points[0])?;
-        let guard = Member::spawn(&mut owned, t.bases[1], cell, points[1])
+        let trader = Member::spawn(&mut owned, t.bases[0], actor_cell, points[0])?;
+        let guard = Member::spawn(&mut owned, t.bases[1], actor_cell, points[1])
             .inspect_err(|_| owned.release())?;
         let mut stop = Stop {
             id,
@@ -1042,6 +1097,8 @@ impl Roadside {
             feedback: "ready".into(),
             orders: Resources::default(),
             scan_delay: 0,
+            spawn_points: points,
+            probes: 2,
             supplies: Supplies::new(t, w.parties[id].cargo),
             activated: false,
         };

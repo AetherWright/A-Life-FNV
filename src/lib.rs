@@ -10,6 +10,17 @@ mod guest;
 pub const STEPS_PER_DAY: u64 = 144;
 pub const MAX_STEPS: u64 = 12;
 const CAP: u8 = 40;
+const RETAIL_TOWNS: [usize; 4] = [0, 1, 2, 4];
+const DROP_LIMIT: u8 = 2;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Retail {
+    enabled: bool,
+    // Delivery eligibility, not a second pool of goods. Only a successful
+    // shop write can withdraw from the town, and the claim is used once.
+    due: [u8; 4],
+    sent: [u64; 4],
+}
 const LOAD: u8 = 6;
 // Keep local supplies in town. Only the surplus can be loaded for export.
 const RESERVE: u8 = 16;
@@ -104,6 +115,8 @@ pub struct World {
     patrol_seen: [bool; 3],
     #[serde(default)]
     short: [bool; 2],
+    #[serde(default)]
+    retail: Retail,
 }
 
 impl World {
@@ -133,6 +146,7 @@ impl World {
             visited: [false; 6],
             patrol_seen: [false; 3],
             short: [false; 2],
+            retail: Retail::default(),
         }
     }
     pub fn cursor(&self) -> u64 {
@@ -163,6 +177,10 @@ impl World {
         let initial = Self::new(0);
         if w.version != 1
             || w.stock.iter().any(|&s| s > CAP)
+            || w.retail
+                .due
+                .iter()
+                .any(|&n| n > DROP_LIMIT || (!w.retail.enabled && n != 0))
             || w.risk.iter().chain(&w.traffic).any(|&v| v > 10)
             || w.parties.iter().zip(initial.parties).any(|(p, seed)| {
                 p.role != seed.role
@@ -246,6 +264,11 @@ impl World {
                 self.stock[town] += amount;
                 p.cargo -= amount;
                 self.stats.delivered = self.stats.delivered.saturating_add(amount.into());
+                if self.retail.enabled && amount > 0 {
+                    if let Some(slot) = RETAIL_TOWNS.iter().position(|&t| t == town) {
+                        self.retail.due[slot] = (self.retail.due[slot] + amount).min(DROP_LIMIT);
+                    }
+                }
             }
         }
         self.encounters(stop);

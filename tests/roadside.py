@@ -30,6 +30,12 @@ class Road:
         self.moves = []
         self.starts = {}
         self.look = None
+        self.probe = False
+        self.buffered = None
+        self.vendors = {0x104C79:0x104C78,0xE2882:0xDA729,0x140DA9:0x13D6A7,0x8CD28:0x8CD27}
+        self.boxes = {vendor: 0x400+i for i,vendor in enumerate(self.vendors)}
+        self.shelves = {c: {100: 73} for c in self.boxes.values()}
+        self.writes = []
         self.named = {"NCRFactionNV": 301,"VCaesarsLegionFaction": 302,
                       "LvlNCRTrooper": 303,"LvlLegionRaiderMelee": 304,
                       "Ammo9mm": 305, "Ammo556mm": 306}
@@ -60,7 +66,7 @@ class Road:
         return Variant("ok", record(handle=handle, form_id=base))
 
     def spawn(self, spec):
-        assert spec.base in self.bases and spec.cell == 101
+        assert spec.base in self.bases and spec.cell == (self.buffered or 101)
         if self.fail == "guard" and self.actors:
             return Variant("err", record(code="failed", message="guard rejected"))
         live = 0xFF000000 + self.serial
@@ -125,28 +131,63 @@ class Road:
         return self.order(actor)
 
     def call(self, name, ref, args):
+        if name == "GetMerchantContainer":
+            assert ref in self.vendors
+            if self.fail == "missing":
+                return Variant("none")
+            return Variant("form", 0xFF000099 if self.fail=="foreign" else self.boxes[ref])
+        if name == "GetItemCount":
+            assert ref in self.shelves and args == [Variant("form",0x151A3)]
+            return Variant("number",float(self.count(ref,0x151A3)))
+        if name == "GetParentWorldspace":
+            return Variant("none")
+        if name == "GetExteriorCell":
+            assert args == [Variant("form",0xDA726),Variant("int",-18),Variant("int",1)]
+            return Variant("form",self.buffered) if self.buffered else Variant("none")
+        if name == "FindClosestActor":
+            assert len(args)==6 and args[-1].payload==384.
+            if self.probe:
+                return Variant("form", next(i for i in self.actors if
+                    self.starts[i].x==args[0].payload and self.starts[i].y==args[1].payload))
+            return Variant("form",12)  # vanilla bystander
         assert name == "GetCrosshairRef"
         return Variant("form", self.look) if self.look else Variant("none")
 
     def count(self, holder, item):
+        if holder in self.shelves:
+            return self.shelves[holder].get(item,0)
         assert self.live(holder) in (20, self.trader)
         return (self.bag if holder == 20 else self.stock).get(item,0)
 
     def add(self, holder, item, n, silent):
-        if self.fail == "grant" and item != 15:
+        if holder in self.shelves:
+            assert item==0x151A3 and silent and 0<n<=2
+            self.writes.append((holder,n))
+            if self.fail == "vendor":
+                return record(code="failed",message="addition refused")
+            self.shelves[holder][item]=self.count(holder,item)+n
+            return
+        if self.fail == "noop" and holder == self.trader and item == 0x151A3:
+            return
+        if self.fail == "grant" and item != 15 and holder==20:
             return record(code="failed",message="grant failed")
         bag = self.bag if holder == 20 else self.stock
         bag[item] = self.count(holder,item) + n
 
     def remove(self, holder, item, n, silent):
-        assert holder == 20 and item == 15 and self.bag[15] >= n
-        self.bag[15] -= n
+        assert holder == self.trader or (holder == 20 and item == 15)
+        bag = self.bag if holder==20 else self.stock
+        assert bag[item]>=n
+        if self.fail=="debit" and holder==self.trader:
+            return record(code="failed",message="debit failed")
+        bag[item] -= n
 
     def imports(self):
         return {
             "resolve": lambda plugin, local: local,
             "by-editor-id": self.named.get,
-            "form-type": lambda f: ("NPC_" if f in (0x15C4DA, 0xED4D1,303,304)
+            "form-type": lambda f: ("NPC_" if f in (0x15C4DA, 0xED4D1,303,304) or f in self.vendors.values()
+                                    else "CONT" if f==500
                                     else "FACT" if f in (301,302)
                                     else "AMMO" if f in (305,306) else "ALCH"),
             "order-move-to": self.move,
@@ -165,7 +206,7 @@ class Road:
             "refs-in-radius": lambda *args: list(self.actors) if self.ref_visible else [],
             "set-confidence": self.layer,
             "clear-layer": self.clear_layer,
-            "base": lambda ref: self.actors.get(ref, 0x15C4DA),
+            "base": lambda ref: (500 if ref in self.shelves else self.vendors.get(ref,self.actors.get(ref,0x15C4DA))),
             "define-faction": self.define,
             "define-npc": self.define,
             "spawn-world-ref": self.spawn,

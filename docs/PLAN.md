@@ -77,6 +77,20 @@ Use the [upstream battle fixture](https://github.com/LootJunkieAzza/NVForever/bl
 
 On natural approach or an explicit passage, compute the current leg's unit direction, sample local terrain and use [MoveTo and Follow](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-ai/src/carry.rs#L4798-L4819). Keep encounter and projection mutually exclusive. Trade pauses the leader and resumes the same destination. Combat takes precedence. The host can reject or stall a path, so a bounded lifetime returns the party to strategic simulation. There is still one live pair at a time. The acceptance tests below for continuous navigation, larger groups and multiplayer remain future work.
 
+## 0.4.0 carried inventory and local deliveries
+
+The live 0.3.0 test confirmed direct purchases, loot and walkers. The player observed a long delay between the projection and its walking pair. The earlier arrival check required the party to close from 4,096 to 1,400 units and cross into the player's cell. Now request the projection at 3,200 units, wake the next gameplay tick and accept a 256-unit margin for snapshot motion. [GetExteriorCell](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-game/src/nvse_jip12.rs#L869) can locate a buffered neighbor. Keep both spawns in one cell. Test at road bends, slopes and cell boundaries near Mojave Outpost.
+
+### One shipment
+
+Probe each spawn twice with [FindClosestActor](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-game/src/nvse_sup1.rs#L222) alongside event and spatial lookups. Only a private base match can bind. Put the remainder and earlier payments on the trader once. For each confirmed stack, track changes in total count. Deduct losses up to the remaining cargo, never credit extra stock for deposits. Direct purchases check the debit, physical removal and player receipt. Failed grants attempt restoration and refund. Death unpacks only unconfirmed stacks and pending receipts. Personal and shipment items of the same type are indistinguishable, so losses count against the shipment first. Changes between samples can cancel out.
+
+### A destination earns its stock
+
+The opt-in pilot uses four [merchant identities](../src/guest/shops.rs). Require a matching placed reference and base, a living enabled NPC and a [merchant container](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-game/src/nvse_amata.rs#L225) in the same master. Check the container's base type. Initialize inventory with [GetItemCount](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-game/src/functions/items.rs#L152) before comparing the [read-only count](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-codemod/src/runtime/gameplay.rs#L625). Test Chet first using [NVForever's observed barter example](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/docs/spec-notes/barter-menu.md#L356).
+
+Only positive cargo accepted by the destination creates a delivery opportunity. After catch-up, transfer at most two units per eligible shop, leaving at most eight bottles on its shelf. Subtract the observed gain from the depot. Clear the opportunity even on failure so a player purchase or reload cannot trigger a refill. Compare the log, per-save totals and real barter inventory before expanding to ammunition, medicine or price changes.
+
 ## Implementation sequence
 
 ### 1. Make one road believable
@@ -110,7 +124,7 @@ Add supply categories, faction-controlled depots, finite reinforcements, wounded
 
 ## In-game acceptance tests
 
-The 0.1.0 build was reported working by the player. The detailed checks below and the revised 0.3.0 encounter test still need a live installation.
+Use a disposable save for the revised 0.4.0 encounter and delivery tests in the README and the checks below.
 
 | Scenario | What to check |
 | --- | --- |

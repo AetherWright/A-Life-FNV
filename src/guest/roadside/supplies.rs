@@ -1,5 +1,5 @@
-//! The shipment stays sealed until a purchase or the trader's death.
-//! Native barter draws only from the merchant's separate pocket inventory.
+//! Until a live reference is identified the manifest owns the supplies.
+//! Once loaded on an actor, falling counts consume the same manifest.
 use super::*;
 
 const CAPS: u32 = 0xF;
@@ -9,6 +9,9 @@ pub(super) struct Supplies {
     pub stims: u8,
     items: [u32; 2],
     receipts: i32,
+    carrier: Option<u32>,
+    // Last observed total (including personal goods) for each loaded stack.
+    observed: [Option<i32>; 2],
 }
 
 impl Supplies {
@@ -18,6 +21,8 @@ impl Supplies {
             stims: 1 + water / 3,
             items: [t.water, t.stimpak],
             receipts: 0,
+            carrier: None,
+            observed: [None; 2],
         }
     }
 
@@ -48,7 +53,73 @@ impl Supplies {
         .collect()
     }
 
+    pub fn mode(&self) -> &'static str {
+        match (self.carrier, self.observed) {
+            (None, _) => "manifest",
+            (_, [Some(_), Some(_)]) => "carried",
+            _ => "partial",
+        }
+    }
+
+    // Only write once per stack, even when a purchase or theft empties it.
+    pub fn load(&mut self, id: u32) {
+        if self.carrier.is_some() {
+            return;
+        }
+        self.carrier = Some(id);
+        for (i, qty) in [self.water, self.stims].into_iter().enumerate() {
+            let item = self.items[i];
+            let before = inventory::count(id, item);
+            if qty > 0 {
+                let _ = inventory::add(id, item, qty.into(), true);
+                let after = inventory::count(id, item);
+                if after <= before {
+                    log::write(
+                        log::Level::Warn,
+                        "A-Life inventory unavailable, retaining sealed stock",
+                    );
+                    continue;
+                }
+                // A partial write must not create a second saleable stack.
+                let added = after.saturating_sub(before).clamp(0, qty.into()) as u8;
+                if i == 0 {
+                    self.water = added;
+                } else {
+                    self.stims = added;
+                }
+                self.observed[i] = Some(after);
+            } else {
+                self.observed[i] = Some(before);
+            }
+        }
+        self.pay_carrier();
+    }
+
+    fn pay_carrier(&mut self) {
+        if let Some(id) = self.carrier {
+            if self.receipts > 0 {
+                let before = inventory::count(id, CAPS);
+                let _ = inventory::add(id, CAPS, self.receipts, true);
+                let paid = inventory::count(id, CAPS).saturating_sub(before);
+                self.receipts -= paid.clamp(0, self.receipts);
+            }
+        }
+    }
+
+    pub fn sync(&mut self) {
+        let Some(id) = self.carrier else { return };
+        for (i, left) in [&mut self.water, &mut self.stims].into_iter().enumerate() {
+            if let Some(last) = self.observed[i].as_mut() {
+                let now = inventory::count(id, self.items[i]);
+                let taken = last.saturating_sub(now).clamp(0, (*left).into());
+                *left -= taken as u8;
+                *last = now;
+            }
+        }
+    }
+
     pub fn buy(&mut self, product: i32) -> Result<String> {
+        self.sync();
         let (item, left, cost, name) = match product {
             0 => (self.items[0], &mut self.water, 10, "purified water"),
             1 => (self.items[1], &mut self.stims, 35, "stimpak"),
@@ -69,8 +140,22 @@ impl Supplies {
             refund(player, paid.clamp(0, cost))?;
             return Err("Couldn't collect payment.".into());
         }
+        let slot = product as usize;
+        let source = self.carrier.zip(self.observed[slot]);
+        if let Some((id, stock)) = source {
+            let _ = inventory::remove(id, item, 1, true);
+            if inventory::count(id, item) != stock - 1 {
+                refund(player, paid)?;
+                return Err("Couldn't take the item from the trader.".into());
+            }
+        }
         let grant = inventory::add(player, item, 1, true);
         if inventory::count(player, item) <= before {
+            if let Some((id, _)) = source {
+                if let Err(e) = inventory::add(id, item, 1, true) {
+                    log::write(log::Level::Warn, &e.message);
+                }
+            }
             refund(player, paid)?;
             return Err(grant
                 .err()
@@ -78,12 +163,24 @@ impl Supplies {
                 .unwrap_or_else(|| "No item received. Payment returned.".into()));
         }
         *left -= 1;
+        let remaining = *left;
+        if let Some((_, stock)) = source {
+            self.observed[slot] = Some(stock - 1);
+        }
         self.receipts += cost;
-        Ok(format!("Bought {name} for {cost} caps. {} left.", *left))
+        self.pay_carrier();
+        Ok(format!("Bought {name} for {cost} caps. {remaining} left."))
     }
 
     // Death can arrive twice, or before a live reference is known.
     pub fn unpack(&mut self, body: u32) {
+        // Carried stacks are already on the body. Only unpack the fallback.
+        if self.observed[0].is_some() {
+            self.water = 0;
+        }
+        if self.observed[1].is_some() {
+            self.stims = 0;
+        }
         for (item, count) in [
             (self.items[0], i32::from(std::mem::take(&mut self.water))),
             (self.items[1], i32::from(std::mem::take(&mut self.stims))),
