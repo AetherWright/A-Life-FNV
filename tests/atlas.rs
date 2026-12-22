@@ -48,3 +48,28 @@ fn sparse_atlas_decodes_and_validates() {
     *invalid.last_mut().unwrap() = 101;
     assert!(Atlas::decode(&invalid).is_none());
 }
+
+#[test]
+fn v2_routes_require_real_decreasing_edges() {
+    let mut b = sample();
+    b[0] = 2;
+    for i in 0..2u16 {
+        b.extend(0u16.to_le_bytes()); // component
+        b.push(2); // a cut-edge endpoint
+        for n in [2u16, 0, 1, 3] {
+            b.extend(n.to_le_bytes());
+        }
+        for h in 0..8 {
+            b.extend((if h == 0 { 0u16 } else { u16::MAX }).to_le_bytes());
+            b.extend((if h == 0 && i == 1 { 120u32 } else { 0 }).to_le_bytes());
+        }
+    }
+    let a = Atlas::decode(&b).unwrap();
+    assert_eq!(a.route_to_hub(1, 0).unwrap().distance, 120);
+    assert!(a.route_to_hub(1, 1).is_none());
+    assert_eq!(a.logistics[0].evidence, [2, 0, 1, 3]);
+    // Change the next hop into a nonzero-cost self loop.
+    let row2 = b.len() - (11 + 8 * 6);
+    b[row2 + 11] = 1;
+    assert!(Atlas::decode(&b).is_none());
+}

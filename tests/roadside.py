@@ -67,7 +67,14 @@ class Road:
         self.panel_serial = 0
         self.item_names = {0x151A3:"Purified water",0x15169:"Stimpak",305:"9mm round",306:"5.56mm round",701:"Scrap metal",702:"Quest medicine",703:"Worn rifle",704:"Equipped ammo"}
         self.item_values = {305:4,306:8,701:10,702:20,703:100,704:2}
-        self.item_types = {701:"MISC",703:"WEAP",704:"AMMO"}
+        self.item_types = {701:"MISC",703:"WEAP",704:"AMMO",0x4240:"AMMO",0x140A9F:"AMMO",
+                           0xEE692:"ARMO",0xEE68F:"ARMO",0xE9C3B:"WEAP"}
+        self.item_names.update({0x4240:"5.56mm round",0x140A9F:"5.56mm AP",
+                                0x13D531:"Caravan lunch",0x140A68:"Weapon repair kit",
+                                0xEE692:"NCR trooper armor",0xEE68F:"NCR trooper helmet",0xE9C3B:"Service rifle"})
+        self.item_values.update({0x4240:8,0x140A9F:12,0x13D531:15,0x140A68:20,
+                                 0xEE692:300,0xEE68F:100,0xE9C3B:500})
+        self.issued_equips = []
         self.equipped_items = set()
         self.panel_fail = False
         self.widget_fail = False
@@ -278,7 +285,7 @@ class Road:
         del self.panels[panel.token]
 
     def items(self,holder):
-        bag=self.bag if holder == 20 else self.merchant_stocks[holder]
+        bag=self.bag if holder == 20 else self.merchant_stocks.get(holder,self.kits.setdefault(holder,{}))
         return [record(item=item,count=qty) for item,qty in bag.items() if qty>0]
 
     def imports(self):
@@ -331,6 +338,7 @@ class Road:
             "value": self.item_values.get,
             "keywords-or-flags": lambda item: ["Quest Item"] if item == 702 else [],
             "equipped": lambda actor: list(self.equipped_items) if actor == 20 else [],
+            "equip": lambda actor,item,silent: self.issued_equips.append((actor,item)) ,
             "create-panel": self.create_panel,
             "upsert-widget": self.upsert_widget,
             "destroy-panel": self.destroy_panel,

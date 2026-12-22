@@ -251,7 +251,8 @@ if "--market" in sys.argv:
     t=panel()
     assert "road exchange open" in cmd(7),cmd(7)
     assert set(rows("pack"))=={305,701},rows("pack")
-    assert {0x151A3,0x15169,305,306} <= set(rows("stock"))
+    std_ammo=306 if 306 in rows("stock") else 0x4240
+    assert {0x151A3,0x15169,305,std_ammo} <= set(rows("stock"))
     assert road.panels[t][0].title.startswith("Road Exchange")
     assert len(widgets()) == 18
     assert "500 caps" in widgets()["pack-title"].kind.payload.text
@@ -299,7 +300,7 @@ if "--market" in sys.argv:
 
     # A staged offer cancels on close, and an old panel token cannot commit
     # against a subsequent menu or another merchant.
-    select("stock",306); ui("buy-5")
+    select("stock",std_ammo); ui("buy-5")
     before=dict(road.bag)
     ui("","panel-closed")
     assert not road.panels and road.bag==before
@@ -307,7 +308,7 @@ if "--market" in sys.argv:
     activate(merchant)
     t2=panel()
     assert t!=t2
-    select("stock",306); ui("buy-1")
+    select("stock",std_ammo); ui("buy-1")
     ui("exchange",token=t)
     assert road.bag==before
     ui("clear")
@@ -324,7 +325,7 @@ if "--market" in sys.argv:
     select("stock",0x151A3); ui("buy-1"); ui("exchange")
     assert road.merchant_stocks[merchant]==first_stock
     assert road.merchant_stocks[second][0x151A3]==11
-    select("stock",306); ui("buy-1")
+    select("stock",std_ammo); ui("buy-1")
     before=dict(road.bag)
     # Death closes the modal immediately, even before the gameplay tick.
     event("death",record(actor=second,killer=None))
@@ -377,7 +378,75 @@ if "--market" in sys.argv:
     activate(replacement)
     assert 701 in rows("stock")
     ui("","panel-closed")
-    print(f"Road Exchange UI, persistent merchant binding, rollback and lifecycle passed. Peak shared fuel = {max(fuel):,}")
+    # Major NCR convoy: real escort members and physically carried restricted
+    # issue. Trade rows cannot contain military arms or uniforms.
+    settings_values["live_party_limit"]=1
+    invoke("on-config-changed","live_party_limit")
+    days=0.
+    road.mojave=False
+    event("new-game")
+    tick()
+    assert "size 5 | capacity 6" in cmd(8,1)
+    assert "size 6 | capacity 9" in cmd(8,3)
+    assert "queued" in cmd(9,1),cmd(8,1)
+    road.mojave=True
+    tick(5)
+    qm=road.trader
+    assert len(road.actors)==5 and "group 5 (5 alive)" in cmd(7),cmd(7)
+    assert len(set(road.actors.values()))==5
+    assert all(road.kits[g][0xE9C3B]==1 and road.kits[g][0xEE692]==1
+               for g in road.actors if g!=qm)
+    armor,helmet,rifle,ap,lunch,repair=0xEE692,0xEE68F,0xE9C3B,0x140A9F,0x13D531,0x140A68
+    stock=road.merchant_stocks[qm]
+    assert [stock[i] for i in (armor,helmet,rifle,ap,lunch,repair)]==[2,2,1,36,8,3],stock
+    activate(qm)
+    assert {ap,lunch,repair} <= set(rows("stock"))
+    assert not {armor,helmet,rifle} & set(rows("stock"))
+    select("stock",lunch); ui("buy-1"); ui("exchange")
+    assert "Exchange complete" in note(),note()
+    assert stock[lunch]==7
+    ui("","panel-closed")
+    settings_values["custom_trade"]=False
+    invoke("on-config-changed","custom_trade")
+    n=len(road.opened)
+    activate(qm)
+    assert not road.panels and len(road.opened)==n
+    cmd(11); tick(2)
+    assert len(road.opened)==n
+    settings_values["custom_trade"]=True
+    invoke("on-config-changed","custom_trade")
+    stock[helmet]=0 # simulate loss before stream-out; never recreate it
+    event("before-save")
+    qsave=json.loads(saved["mojave"])
+    assert qsave["merchant_stock"][1]["reserve"][str(helmet)]==0
+    event("game-loaded")
+    road.mojave=False
+    days=15.01/144
+    tick(4)
+    assert "queued" in cmd(9,1),cmd(8,1)
+    road.mojave=True
+    tick(5)
+    actual=road.merchant_stocks[road.trader]
+    assert len(road.actors)==5 and actual.get(helmet,0)==0 and actual[armor]==2 and actual[rifle]==1 and actual[lunch]==7,actual
+    assert actual[15]==qsave["merchant_stock"][1]["caps"]
+    # Migrate pre-0.13 stock without losing the owner's existing caps/scrap.
+    days=0.
+    road.mojave=False
+    event("new-game")
+    tick()
+    event("before-save")
+    old=json.loads(saved["mojave"])
+    old["merchant_stock"]=[None,None,None,{"caps":123,"water_extra":0,"goods":{"701":3}},None,None]
+    saved["mojave"]=json.dumps(old).encode()
+    event("game-loaded")
+    tick()
+    assert "queued" in cmd(9,3),cmd(8,3)
+    road.mojave=True
+    tick(5)
+    actual=road.merchant_stocks[road.trader]
+    assert len(road.actors)==6 and "group 6 (6 alive)" in cmd(7),cmd(7)
+    assert actual[15]==123 and actual[701]==3 and actual[armor]==3 and actual[helmet]==3 and actual[rifle]==2 and actual[lunch]==10,actual
+    print(f"Road Exchange, NCR convoy size/issue restriction, save migration, persistence and rollback passed. Peak shared fuel = {max(fuel):,}")
     sys.exit(0)
 
 if "--pool" in sys.argv:
@@ -614,6 +683,10 @@ if "--quiet" in sys.argv:
         if "--atlas" in sys.argv:
             assert "reachable markers" in cmd(22),cmd(22)
             assert "marker" in cmd(22,0),cmd(22,0)
+            if "--logistics" in sys.argv:
+                assert "hub routes baked" in cmd(22),cmd(22)
+                assert "exterior NCR 1" in cmd(22,0),cmd(22,0)
+                assert "doors 1" in cmd(22,0),cmd(22,0)
             assert "grade" in cmd(18,1),cmd(18,1)
         dx, dy = 7 / math.hypot(7,11), 11 / math.hypot(7,11)
         road.player = record(x=-83968.+8200*dx,y=-100352.+8200*dy,z=8376.)
@@ -622,7 +695,7 @@ if "--quiet" in sys.argv:
         road.buffered = 102
         road.range = 8200.
         tick(4)
-        assert len(road.actors) == 2 and "baked" in cmd(7) and "natural start 8200" in cmd(7),cmd(7)
+        assert len(road.actors) == 5 and "baked" in cmd(7) and "natural start 8200" in cmd(7),cmd(7)
         assert not agents and serial == 0
     print(f"Invisible projection smoke test passed. Peak shared fuel = {max(fuel):,}")
     sys.exit(0)

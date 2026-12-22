@@ -37,4 +37,4 @@ description = "Show a message when no baked route data is installed."
 [custom_trade]
 type = "bool"
 default = true
-description = "Open the roadside trade ledger with two inventories and a combined offer. Turn off to restore dialogue and native barter."
+description = "Open the roadside trade ledger with two inventories and a combined offer. Turn off for dialogue and civilian native barter; NCR military issue remains restricted."

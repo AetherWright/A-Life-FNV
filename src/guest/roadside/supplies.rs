@@ -28,7 +28,7 @@ impl Supplies {
 
     // The registered root is cached across openings. Only responses to a
     // choice have a current count, so the root shows prices alone.
-    pub fn choices(&self, counts: bool) -> Vec<DialogueChoice> {
+    pub fn choices(&self, counts: bool, restricted: bool) -> Vec<DialogueChoice> {
         let price = |name: &str, left: u8, cost: u8| {
             if counts {
                 format!("{name} ({left} left) - {cost} caps")
@@ -43,6 +43,8 @@ impl Supplies {
                 "trade",
                 if settings::get().custom_trade {
                     "Let's open the trade ledger.".into()
+                } else if restricted {
+                    "What supplies are available?".into()
                 } else {
                     "Let's barter for your other goods.".into()
                 },

@@ -259,7 +259,7 @@ fn roster_capacity_is_stable_and_legacy_cargo_is_not_created() {
     let world = World::new(0);
     let mut old: serde_json::Value = serde_json::from_slice(&world.snapshot()).unwrap();
     for id in 0..6 {
-        assert!((2..=4).contains(&party_size(id)));
+        assert!((2..=6).contains(&party_size(id)));
         assert_eq!(world.parties()[id].cargo(), cargo_capacity(id));
         old["parties"][id]["cargo"] = 6.into();
     }
@@ -330,6 +330,7 @@ fn merchant_manifest_survives_saves_but_not_destruction() {
         caps: 42,
         water_extra: 2,
         goods: [(123, 17)].into(),
+        reserve: None,
     };
     assert!(world.set_merchant_stock(0, stock.clone()));
     assert!(!world.set_merchant_stock(6, stock.clone()));
@@ -347,4 +348,22 @@ fn merchant_manifest_survives_saves_but_not_destruction() {
     assert!(!restored.set_merchant_stock(0, stock));
     restored.advance(1);
     assert!(restored.merchant_stock(0).is_none());
+}
+
+#[test]
+fn ncr_issue_is_restricted_to_supply_slots_and_persists_zero_counts() {
+    use alife_fnv::warehouse::MerchantStock;
+    let mut w = World::new(0);
+    let stock = MerchantStock {
+        reserve: Some([(0xEE692, 2), (0xEE68F, 0), (0xE9C3B, 1)].into()),
+        ..Default::default()
+    };
+    assert!(!w.set_merchant_stock(0, stock.clone()));
+    assert!(w.set_merchant_stock(1, stock.clone()));
+    assert_eq!(
+        World::restore(&w.snapshot()).unwrap().merchant_stock(1),
+        Some(&stock)
+    );
+    w.destroy_party(1, 1);
+    assert!(w.merchant_stock(1).is_none());
 }

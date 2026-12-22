@@ -37,7 +37,12 @@ fn supported(item: u32, equipped: &BTreeSet<u32>) -> Option<u32> {
     Some(id)
 }
 
-pub(super) fn capture(id: u32, water: u32, cargo: u8) -> Option<MerchantStock> {
+pub(super) fn capture(
+    id: u32,
+    water: u32,
+    cargo: u8,
+    reserve: Option<&[u32]>,
+) -> Option<MerchantStock> {
     let equipment = actors::equipped(id).into_iter().collect();
     let rows = inventory::items(id);
     if rows.len() >= 1024 {
@@ -49,7 +54,15 @@ pub(super) fn capture(id: u32, water: u32, cargo: u8) -> Option<MerchantStock> {
             .saturating_sub(cargo.into())
             .max(0) as u32,
         goods: BTreeMap::new(),
+        reserve: reserve.map(|_| BTreeMap::new()),
     };
+    if let (Some(ids), Some(issued)) = (reserve, stock.reserve.as_mut()) {
+        for &local in ids {
+            let form = quartermaster::reserve_item(local)?;
+            let count = inventory::count(id, form);
+            issued.insert(local, u32::try_from(count).ok()?);
+        }
+    }
     for row in rows {
         if row.count <= 0 || row.item == water || row.item == CAPS {
             continue;
@@ -108,6 +121,16 @@ pub(super) fn restore(id: u32, water: u32, cargo: u8, stock: &MerchantStock) -> 
             return Err("stored item no longer eligible for restoration".into());
         }
         targets.insert(item, qty as i32);
+    }
+    if let Some(reserve) = stock.reserve.as_ref() {
+        for (&local, &qty) in reserve {
+            let form = quartermaster::reserve_item(local)
+                .ok_or("stored military issue no longer resolves")?;
+            if form == water || targets.contains_key(&form) {
+                return Err("military issue overlaps saleable stock".into());
+            }
+            targets.insert(form, qty as i32);
+        }
     }
     targets.insert(CAPS, stock.caps as i32);
     targets.insert(water, (stock.water_extra + u32::from(cargo)) as i32);

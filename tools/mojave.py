@@ -50,9 +50,15 @@ FORM_ROLES = (
     ("ammo_9mm", b"AMMO", ("ammo9mm",), 0),
     ("ammo_556", b"AMMO", ("ammo556mm",), 0),
     ("outpost_quest", b"QUST", ("vmojave",), 0),
+    ("ammo_556_ap", b"AMMO", ("ammo556mmarmorpiercing",), 0x140A9F),
+    ("caravan_lunch", b"ALCH", ("caravanlunch",), 0x13D531),
+    ("weapon_repair_kit", b"ALCH", ("nvrepairkit",), 0x140A68),
+    ("ncr_trooper_armor", b"ARMO", ("armornvncrtrooper",), 0xEE692),
+    ("ncr_trooper_helmet", b"ARMO", ("helmetnvncrtrooper",), 0xEE68F),
+    ("service_rifle", b"WEAP", ("weapnvservicerifle",), 0xE9C3B),
 )
 ITEM_TAGS = {b'ALCH': 1, b'AMMO': 2, b'MISC': 3}
-FORM_TAGS = {r[1] for r in FORM_ROLES} | set(ITEM_TAGS)
+FORM_TAGS = {r[1] for r in FORM_ROLES} | set(ITEM_TAGS) | {b"DOOR"}
 
 
 def catalog_forms(found):
@@ -142,6 +148,7 @@ def records(f, end, worlds, world=None, cell=None, depth=0):
             b"TXST",
             b"CELL",
             b"REFR",
+            b"ACHR",
             b"NAVM",
             b"LAND",
         } | FORM_TAGS):
@@ -158,12 +165,12 @@ def records(f, end, worlds, world=None, cell=None, depth=0):
             data = stream.decompress(data[4:], expected + 1)
             if len(data) != expected or not stream.eof or stream.unused_data:
                 raise ValueError(f"bad compression at {start}")
-        if tag == b"REFR" and b"XMRK" not in data:
+        if tag == b"REFR" and b"XMRK" not in data and b"XTEL" not in data:
             continue
         yield tag, form, flags, world, cell, list(fields(data))
 
 
-def load(path, found=None):
+def load(path, found=None, evidence=None):
     worlds, cells, textures, sets, layers, meshes, markers = (
         set(),
         {},
@@ -189,6 +196,11 @@ def load(path, found=None):
             elif tag in FORM_TAGS:
                 if found is not None and 0 < fid <= 0xFFFFFF:
                     found[fid] = (tag, name.casefold())
+                if evidence is not None and tag == b"NPC_":
+                    # Only record explicitly listed membership. Templates,
+                    # scripts, hidden refs, and current allegiance are not inferred.
+                    evidence["npc_factions"][fid] = {u32(d) for t,d in subs
+                        if t == b"SNAM" and len(d) >= 5 and d[4] < 128}
             elif tag == b"TXST":
                 sets[fid] = name + " " + string(s.get(b"TX00", b""))
             elif tag == b"LTEX":
@@ -220,6 +232,16 @@ def load(path, found=None):
                         icon=ICONS[icon] if icon < len(ICONS) else "unknown",
                         disabled=bool(flags & 0x800),
                     )
+            elif tag in (b"ACHR", b"REFR") and evidence is not None:
+                # Exterior placed actor or linked door only; never count
+                # initially disabled/enable-parent controlled placements.
+                if (cell is not None and not flags & 0x800 and b"XESP" not in s
+                        and len(s.get(b"NAME", b"")) == 4 and len(s.get(b"DATA", b"")) >= 12):
+                    xyz = unpack_from("<fff", s[b"DATA"])
+                    if all(isfinite(v) and abs(v) <= 500000 for v in xyz):
+                        destination = s.get(b"XTEL", b"")
+                        if tag == b"ACHR" or (len(destination) >= 4 and u32(destination)):
+                            evidence["placements"].append((fid,tag,u32(s[b"NAME"]),xyz))
             elif tag == b"LAND":
                 layers[cell] = [
                     (t, b) for t, b in subs if t in (b"BTXT", b"ATXT", b"VTXT")
@@ -530,7 +552,8 @@ def center(hub):
 
 def bake(path, road_first=False):
     forms = {}
-    cells, layers, roads, meshes, marks = load(path, forms)
+    evidence = dict(npc_factions={}, placements=[])
+    cells, layers, roads, meshes, marks = load(path, forms, evidence)
     catalog = catalog_forms(forms)
     net = Network(cells, layers, roads, meshes)
     if not net.points or not marks:
@@ -612,6 +635,15 @@ def bake(path, road_first=False):
         edges=len(edges),
         baked=len(lanes),
     )
+    baked_atlas = atlas(marks, snaps, edges, hubs, lanes, attempts, forms, evidence, catalog)
+    rows=baked_atlas["logistics"]["nodes"]
+    stats.update(components=len({r["component"] for r in rows}),
+                 cut_nodes=sum(r["cut"] for r in rows),
+                 cut_edges=len(baked_atlas["logistics"]["bridges"]),
+                 hub_routes=sum(hop != 65535 for r in rows for hop,_ in r["hub_routes"]),
+                 ncr_placements=sum(len(r["evidence"]["ncr"]) for r in rows),
+                 legion_placements=sum(len(r["evidence"]["legion"]) for r in rows),
+                 linked_doors=sum(len(r["evidence"]["doors"]) for r in rows))
     return dict(
         version=2,
         grids=grids,
@@ -624,7 +656,7 @@ def bake(path, road_first=False):
         lanes=lanes,
         missing=missing,
         attempts=attempts,
-        atlas=atlas(marks, snaps, edges, hubs, lanes, attempts, forms),
+        atlas=baked_atlas,
     )
 
 
@@ -641,7 +673,7 @@ def path_profile(points):
                 grade=min(65535, round(maxgrade*1000)))
 
 
-def atlas(marks, snaps, edges, hubs, lanes, attempts, forms):
+def atlas(marks, snaps, edges, hubs, lanes, attempts, forms, evidence=None, catalog=None):
     """Offline marker graph, network catchments, road profiles and item identity.
     The graph is sparse: no invented bridge between disconnected components."""
     fids = sorted(i for i in snaps if 0 < i <= 0xffffff and 0 < marks[i]["cell"] <= 0xffffff)
@@ -692,23 +724,116 @@ def atlas(marks, snaps, edges, hubs, lanes, attempts, forms):
     items = [(fid,ITEM_TAGS[tag]) for fid,(tag,_) in sorted(forms.items()) if tag in ITEM_TAGS]
     if len(items) > 8192:
         raise ValueError("atlas exceeds 8192 item IDs")
-    return dict(version=1, nodes=nodes, edges=links, profiles=profiles, items=items)
+    network = logistics(nodes, adj, hubs, indexes, evidence or {}, catalog or {}, forms)
+    return dict(version=2, nodes=nodes, edges=links, profiles=profiles, items=items, logistics=network)
+
+
+def logistics(nodes, adj, hubs, indexes, evidence, catalog, forms):
+    """Precompute graph routing and cautious exterior settlement evidence."""
+    n = len(nodes)
+    # Tarjan articulation vertices/bridges on the sparse strategic graph,
+    # not on individual NAVM triangles (a graph cut is not proof of a bridge).
+    component = [-1]*n
+    low, depth = [0]*n, [-1]*n
+    cuts, bridges = set(), set()
+    clock = 0
+    def visit(a, parent, root):
+        nonlocal clock
+        component[a] = root
+        depth[a] = low[a] = clock
+        clock += 1
+        children = 0
+        for b,w in adj[a]:
+            if depth[b] < 0:
+                children += 1
+                visit(b,a,root)
+                low[a] = min(low[a],low[b])
+                if low[b] > depth[a]:
+                    bridges.add((min(a,b),max(a,b)))
+                if parent != -1 and low[b] >= depth[a]:
+                    cuts.add(a)
+            elif b != parent:
+                low[a] = min(low[a],depth[b])
+        if parent == -1 and children > 1:
+            cuts.add(a)
+    for a in range(n):
+        if component[a] < 0:
+            visit(a,-1,a)
+    bridge_nodes = {v for pair in bridges for v in pair}
+    # Precompute next hop and cost from each marker to each matched hub.
+    # 65535 means unreachable; zero cost is the hub itself.
+    routes = [[(65535,0) for _ in hubs] for _ in nodes]
+    for h,row in enumerate(hubs):
+        if row["marker"] not in indexes:
+            continue
+        start = indexes[row["marker"]]
+        best = {start:0}
+        routes[start][h] = (start,0)
+        queue = [(0,start)]
+        while queue:
+            d,a = heappop(queue)
+            if best[a] != d:
+                continue
+            for b,w in adj[a]:
+                nd = d+w
+                if nd < best.get(b,float("inf")):
+                    best[b] = nd
+                    routes[b][h] = (a,nd)
+                    heappush(queue,(nd,b))
+                elif nd == best[b] and a < routes[b][h][0]:
+                    routes[b][h] = (a,nd)
+    # Evidence is near a marker, not territorial ownership, door safety,
+    # current population, a verified merchant chest or an indoor path.
+    facts = [dict(ncr=[],legion=[],known_merchants=[],doors=[]) for _ in nodes]
+    faction = {key:catalog.get(slot,{}).get("id") for key,slot in [("ncr",4),("legion",6)]}
+    known = {0x104C78,0xDA729,0x13D6A7,0x8CD27}
+    for ref,tag,base,xyz in evidence.get("placements",[]):
+        base_type = forms.get(base,(None,""))[0]
+        if tag == b"ACHR" and base_type == b"NPC_":
+            memberships=evidence.get("npc_factions",{}).get(base,set())
+            labels=[key for key,fid in faction.items() if fid is not None and fid in memberships]
+            if base in known: labels.append("known_merchants")
+        elif tag == b"REFR" and base_type == b"DOOR":
+            labels=["doors"]
+        else:
+            continue
+        if not labels:
+            continue
+        nearby = [(dist(xyz[:2],m["xyz"][:2]),i) for i,m in enumerate(nodes)
+                  if abs(xyz[2]-m["xyz"][2]) <= 512]
+        if nearby:
+            d,i=min(nearby)
+            if d <= 4096:
+                for label in labels:
+                    facts[i][label].append(ref)
+    rows = []
+    for i in range(n):
+        rows.append(dict(component=component[i],cut=i in cuts,bridge_end=i in bridge_nodes,
+                         hub_routes=routes[i],evidence={k:sorted(set(v)) for k,v in facts[i].items()}))
+    return dict(nodes=rows, bridges=sorted(bridges))
 
 
 def atlas_payload(a):
     nodes, edges, profiles, items = a["nodes"], a["edges"], a["profiles"], a["items"]
-    body = bytearray(pack("<BHHHB", 1,len(nodes),len(edges),len(items),len(profiles)))
+    body = bytearray(pack("<BHHHB", a["version"],len(nodes),len(edges),len(items),len(profiles)))
     for n in nodes:
         # Cap the UTF-8 byte count, preserving a whole codepoint.
         label = n["name"].encode("utf8")[:64].decode("utf8","ignore").encode("utf8")
         body.extend(pack("<IIfffBBIB",n["id"],n["cell"],*n["xyz"],n["icon"],n["hub"],n["hub_distance"],len(label)))
         body.extend(label)
-    for a,b,length in edges:
-        body.extend(pack("<HHI",a,b,length))
+    for left,right,length in edges:
+        body.extend(pack("<HHI",left,right,length))
     for fid,kind in items:
         body.extend(pack("<IB",fid,kind))
     for i,r in sorted(profiles.items()):
         body.extend(pack("<BIIIHB",int(i),r["length"],r["ascent"],r["descent"],r["grade"],r["paint"]))
+    if a["version"] == 2:
+        for row in a["logistics"]["nodes"]:
+            bits = int(row["cut"]) | (int(row["bridge_end"]) << 1)
+            counts = [min(65535,len(row["evidence"][key])) for key in ("ncr","legion","known_merchants","doors")]
+            body.extend(pack("<HB4H",row["component"],bits,*counts))
+            for hop,cost in row["hub_routes"]:
+                body.extend(pack("<HI",hop,cost))
     return b"AIDX" + pack("<I",len(body)) + body
 
 
@@ -736,7 +861,7 @@ def payload(graph):
     )
 
 
-CAPACITY = 184344 + 8 + 8192 * 8 + 128 + 131072
+CAPACITY = 184344 + 8 + 8192 * 8 + 128 + 163840
 SLOT = b"ALIFE-ROADS-V2!!" + bytes([254]) * (4 + CAPACITY)
 
 
@@ -761,8 +886,8 @@ def personalize(template, dest, lanes):
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.12.0":
-            raise ValueError("use the original 0.12.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.13.0":
+            raise ValueError("use the original 0.13.0 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -795,7 +920,7 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.12.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.13.0 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
@@ -832,12 +957,12 @@ def main():
             if len(forms)>len(FORM_ROLES) or len({slot for slot,_ in forms})!=len(forms) or any(slot>=len(FORM_ROLES) or not 0<fid<=0xffffff for slot,fid in forms):
                 parser.error("invalid form catalog entry")
             trailer=trailer[end:]
-        if trailer and (len(trailer)<9 or trailer[:4]!=b"AIDX" or u32(trailer[4:8])!=len(trailer)-8 or trailer[8]!=1):
+        if trailer and (len(trailer)<9 or trailer[:4]!=b"AIDX" or u32(trailer[4:8])!=len(trailer)-8 or trailer[8] not in (1,2)):
             parser.error("invalid atlas extension")
         if cursor > len(data) or not count:
             parser.error("invalid or empty lane data")
         args.out.mkdir(exist_ok=True, parents=True)
-        output = args.out / "ALife-FNV-0.12.0-local.zip"
+        output = args.out / "ALife-FNV-0.13.0-local.zip"
         personalize(args.template, output, data)
         print(f"Reused {count} baked lanes and {cells} indexed cells from {args.reuse_roads}")
         print(output)
@@ -869,7 +994,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.12.0-local.zip"
+            output = args.out / "ALife-FNV-0.13.0-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return

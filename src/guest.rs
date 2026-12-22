@@ -469,7 +469,8 @@ impl CodeModV03 for Mojave {
                 let (from,to) = p.endpoints();
                 let i = index.unwrap();
                 let supply = if let Some(at) = w.replacement_due(i) { return Ok(Value::Text(format!("{} | replacement due in {} game minutes", Formation::of(i).label(), at.saturating_sub(w.cursor)*10))); } else if w.locked(i) {" | locked by vMojave"} else if (6..8).contains(&i) && w.short[i-6] { " | short of supplies" } else { "" };
-                Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{} | road {} | size {} | capacity {}",
+                let reserve = w.merchant_stock(i).and_then(|s|s.reserve.as_ref()).map_or_else(String::new, |r|format!(" | {} reserved issue items",r.values().sum::<u32>()));
+                Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{} | road {} | size {} | capacity {}{reserve}",
                     Formation::of(i).label(), p.role, TOWNS[from].0, TOWNS[to].0, p.progress, ROADS[p.road].2,
                     p.cargo,w.risk[p.road],w.stock[to],CAP,p.road,party_size(i),cargo_capacity(i))))
             });

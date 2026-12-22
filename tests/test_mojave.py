@@ -64,7 +64,7 @@ def mesh(fid, cell, points, neighbor, back, kind, water):
     return rec(b"NAVM", fid, data, 0x40000)
 
 
-def fixture(kind=0, water=False):
+def fixture(kind=0, water=False, evidence=False):
     a, b = m.center(m.HUBS[1]), m.center(m.HUBS[2])
     points = [tuple(x + (y - x) * j / 159 for x, y in zip(a, b)) for j in range(160)]
     marks = (
@@ -73,6 +73,13 @@ def fixture(kind=0, water=False):
         + marker(3, b"Closed", a, 0x800)
     )
     marks += marker(4, b"Primm South", points[33]) + marker(5, b"North", points[90])
+    if evidence:
+        def placed(tag,fid,base,flags=0,extra=b""):
+            return rec(tag,fid,sub(b"NAME",pack("<I",base))+sub(b"DATA",pack("<6f",*a,8376,0,0,0))+extra,flags)
+        marks += placed(b"ACHR",0x902,0x901)
+        marks += placed(b"ACHR",0x903,0x901,0x800)
+        marks += placed(b"ACHR",0x904,0x901,extra=sub(b"XESP",pack("<II",1,0)))
+        marks += placed(b"REFR",0x905,0x906,extra=sub(b"XTEL",pack("<I",0x907)))
     persistent = rec(b"CELL", 40, b"") + group(40, 6, group(40, 8, marks))
     ext = b""
     for i in range(2):
@@ -94,6 +101,10 @@ def fixture(kind=0, water=False):
     )
     textures = group(b"LTEX", 0, rec(b"LTEX", 3, sub(b"TNAM", pack("<I", 99))))
     textures += group(b"TXST", 0, rec(b"TXST", 99, sub(b"TX00", b"asphalt.dds\0")))
+    if evidence:
+        textures += group(b"FACT",0,rec(b"FACT",0xA46E7,sub(b"EDID",b"NCRFactionNV\0")))
+        textures += group(b"NPC_",0,rec(b"NPC_",0x901,sub(b"EDID",b"TestNPC\0")+sub(b"SNAM",pack("<IB3x",0xA46E7,0))))
+        textures += group(b"DOOR",0,rec(b"DOOR",0x906,sub(b"EDID",b"TestDoor\0")))
     return rec(b"TES4", 0, b"") + textures + group(b"WRLD", 0, wrld)
 
 
@@ -128,6 +139,22 @@ class Graph(unittest.TestCase):
         disconnected = self.graph(fixture(water=True))["atlas"]
         node = next(n for n in disconnected["nodes"] if n["id"] == 4)
         self.assertEqual((node["hub"], node["degree"]), (255, 0))
+
+    def test_logistics(self):
+        a = self.graph(fixture(evidence=True))["atlas"]
+        self.assertEqual(a["version"],2)
+        data=a["logistics"]["nodes"]
+        self.assertEqual(data[0]["evidence"]["ncr"],[0x902])
+        self.assertEqual(data[0]["evidence"]["doors"],[0x905])
+        self.assertTrue(data[2]["cut"])
+        self.assertTrue(data[2]["bridge_end"])
+        # Primm -> Outpost follows 0->2->3->1, not a direct false hop.
+        self.assertEqual(data[0]["hub_routes"][2][0],2)
+        self.assertGreater(data[0]["hub_routes"][2][1],0)
+        self.assertEqual(data[1]["hub_routes"][2],(1,0))
+        b=self.graph(fixture(water=True))["atlas"]
+        self.assertEqual(b["logistics"]["nodes"][2]["hub_routes"][1],(65535,0))
+        self.assertNotEqual(b["logistics"]["nodes"][2]["component"],b["logistics"]["nodes"][0]["component"])
 
     def test_no_shortcuts(self):
         for data in [fixture(1), fixture(3), fixture(water=True)]:
@@ -287,7 +314,7 @@ class Graph(unittest.TestCase):
             with zipfile.ZipFile(src, "w") as out:
                 for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
                     root = "NVForever/CodeMods/" + name + "/"
-                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.12.0"')
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.13.0"')
                     out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
             with zipfile.ZipFile(src, "a") as out:
                 out.writestr("NVForever/CodeMods/alife-fnv/config.toml", "[debug_markers]\ntype=\"bool\"\ndefault=false")

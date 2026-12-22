@@ -12,6 +12,7 @@ use nvforever_codemod::{
 
 mod market;
 mod navigation;
+mod quartermaster;
 mod supplies;
 mod warehouse;
 use supplies::Supplies;
@@ -178,7 +179,11 @@ fn define(owned: &mut Resources, formation: Formation, id: usize) -> Result<Temp
         ]
     };
     if !cfg!(feature = "debug-proxies") {
-        for slot in 2..4 {
+        for slot in 2..if formation == Formation::NcrSupply {
+            6
+        } else {
+            4
+        } {
             bases.push(clone(escort, &format!("alife_{key}_wing_{slot}"), second)?);
         }
     }
@@ -452,10 +457,15 @@ struct Stop {
     market: Option<market::Market>,
     trade_faulted: bool,
     restore_stock: Option<crate::warehouse::MerchantStock>,
+    reserve_ids: Option<Vec<u32>>,
     activated: bool,
 }
 
 impl Stop {
+    fn restricted(&self) -> bool {
+        !cfg!(feature = "debug-proxies") && Formation::of(self.id) == Formation::NcrSupply
+    }
+
     fn bound(&self) -> bool {
         self.trader.live.is_some()
             && self.guard.live.is_some()
@@ -584,16 +594,20 @@ impl Stop {
             .map_err(message)?,
         );
         let (from, to) = w.parties[self.id].endpoints();
-        let greeting = format!(
-            "Came out of {}. We're bound for {}. Need something before we move on?",
-            TOWNS[from].0, TOWNS[to].0
-        );
+        let greeting = if self.restricted() {
+            format!("NCR supply detail from {} to {}. I can trade surplus supplies, but uniforms and arms are reserved for issue.", TOWNS[from].0, TOWNS[to].0)
+        } else {
+            format!(
+                "Came out of {}. We're bound for {}. Need something before we move on?",
+                TOWNS[from].0, TOWNS[to].0
+            )
+        };
         self.shop.0.push(
             dialogue_audio::register_dialogue_root(
                 DialogueTarget::ActorRef(trader),
                 ROOT,
                 &greeting,
-                &self.supplies.choices(false),
+                &self.supplies.choices(false, self.restricted()),
             )
             .map_err(message)?,
         );
@@ -775,6 +789,11 @@ impl Stop {
                 }
             }
         }
+        if self.restricted() {
+            return dialogue_audio::open_dialogue(self.trader.alias, ROOT)
+                .map(|()| "military supplies dialogue requested")
+                .map_err(message);
+        }
         rpg_economy::open_barter(self.trader.alias).map_err(message)?;
         Ok("barter requested")
     }
@@ -834,6 +853,7 @@ impl Stop {
         // Each patrol member carries personal supplies, not export cargo.
         // Attempt a kit once per actor; never refill after combat or looting.
         if !cfg!(feature = "debug-proxies") && !Formation::of(self.id).merchant() {
+            let ncr = Formation::of(self.id) == Formation::NcrPatrol;
             for member in [&mut self.trader, &mut self.guard]
                 .into_iter()
                 .chain(&mut self.extras)
@@ -844,6 +864,22 @@ impl Stop {
                         for item in self.kit {
                             let _ = inventory::add(id, item, 1, true);
                         }
+                        if ncr {
+                            quartermaster::ensure_escort_kit(id);
+                        }
+                    }
+                }
+            }
+        }
+        if self.restricted() {
+            for member in std::iter::once(&mut self.guard).chain(&mut self.extras) {
+                if let Some(id) = member.live.filter(|&id| !refs::is_disabled(id)) {
+                    if !member.kit_loaded && !member.dead() {
+                        member.kit_loaded = true;
+                        for item in self.kit {
+                            let _ = inventory::add(id, item, 1, true);
+                        }
+                        quartermaster::ensure_escort_kit(id);
                     }
                 }
             }
@@ -892,7 +928,12 @@ impl Stop {
             return;
         }
         if let Some(id) = self.trader.live.filter(|&id| !refs::is_disabled(id)) {
-            if let Some(stock) = warehouse::capture(id, self.kit[0], self.supplies.water) {
+            if let Some(stock) = warehouse::capture(
+                id,
+                self.kit[0],
+                self.supplies.water,
+                self.reserve_ids.as_deref(),
+            ) {
                 w.set_merchant_stock(self.id, stock);
             } else {
                 log::write(
@@ -1435,11 +1476,18 @@ impl Lane {
                 reply.text = s.buy(w, i32::from(e.choice_id == "stim"));
                 reply.duration_secs = 1.5;
                 reply.close = false;
-                reply.choices = s.supplies.choices(true);
+                reply.choices = s.supplies.choices(true, s.restricted());
                 reply.next_node_id = ROOT.into();
             }
             "trade" => {
-                self.request_trade(Some(e.npc), false);
+                if s.restricted() && !settings::get().custom_trade {
+                    reply.text = "Military equipment is reserved for issue. I can spare water and medical supplies.".into();
+                    reply.close = false;
+                    reply.choices = s.supplies.choices(true, true);
+                    reply.next_node_id = ROOT.into();
+                } else {
+                    self.request_trade(Some(e.npc), false);
+                }
             }
             "road" => {
                 let p = w.parties[s.id];
@@ -1457,7 +1505,7 @@ impl Lane {
                 reply.text = format!("{road} Word is {} is {news}.", TOWNS[to].0);
                 reply.duration_secs = 5.;
                 reply.close = false;
-                reply.choices = s.supplies.choices(true);
+                reply.choices = s.supplies.choices(true, s.restricted());
                 reply.next_node_id = ROOT.into();
             }
             _ => (),
@@ -1749,6 +1797,26 @@ impl Lane {
                     .inspect_err(|_| owned.release())?,
             );
         }
+        let old_stock = if cfg!(feature = "debug-proxies") {
+            None
+        } else {
+            w.merchant_stock(id).cloned()
+        };
+        let restore_stock = if !cfg!(feature = "debug-proxies") && formation == Formation::NcrSupply
+        {
+            Some(quartermaster::manifest(
+                id,
+                t,
+                w.parties[id].cargo,
+                old_stock,
+            ))
+        } else {
+            old_stock
+        };
+        let reserve_ids = restore_stock
+            .as_ref()
+            .and_then(|s| s.reserve.as_ref())
+            .map(|r| r.keys().copied().collect());
         let mut stop = Stop {
             id,
             cell,
@@ -1783,11 +1851,8 @@ impl Lane {
             activated: false,
             market: None,
             trade_faulted: false,
-            restore_stock: if cfg!(feature = "debug-proxies") {
-                None
-            } else {
-                w.merchant_stock(id).cloned()
-            },
+            restore_stock,
+            reserve_ids,
         };
         if let Err(e) = stop.register(t, w).and_then(|()| a.retire()) {
             stop.release();

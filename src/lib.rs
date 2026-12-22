@@ -31,11 +31,20 @@ pub fn party_size(id: usize) -> usize {
     if cfg!(feature = "debug-proxies") {
         return 2;
     }
-    2 + ((id / 2 + id / 6) % 3)
+    match Formation::of(id) {
+        Formation::NcrSupply if id == 1 => 5,
+        Formation::NcrSupply => 6,
+        _ => 2 + ((id / 2 + id / 6) % 3),
+    }
 }
 pub fn cargo_capacity(id: usize) -> u8 {
     if id < 6 {
-        (party_size(id) * 3) as u8
+        // Reinforcements are security, not extra freight. Preserve legacy cargo balances.
+        (if cfg!(feature = "debug-proxies") {
+            2
+        } else {
+            2 + ((id / 2 + id / 6) % 3)
+        } * 3) as u8
     } else {
         0
     }
@@ -212,7 +221,11 @@ impl World {
     }
 
     pub fn set_merchant_stock(&mut self, id: usize, stock: warehouse::MerchantStock) -> bool {
-        if id >= 6 || self.inactive(id) || !stock.valid() {
+        if id >= 6
+            || self.inactive(id)
+            || !stock.valid()
+            || (stock.reserve.is_some() && Formation::of(id) != Formation::NcrSupply)
+        {
             return false;
         }
         self.merchant_stock[id] = Some(stock);
@@ -230,10 +243,13 @@ impl World {
         let w: Self = serde_json::from_slice(bytes).ok()?;
         let initial = Self::new(0);
         if w.version != 1
-            || w.merchant_stock
-                .iter()
-                .enumerate()
-                .any(|(id, stock)| stock.as_ref().is_some_and(|s| !s.valid() || w.inactive(id)))
+            || w.merchant_stock.iter().enumerate().any(|(id, stock)| {
+                stock.as_ref().is_some_and(|s| {
+                    !s.valid()
+                        || w.inactive(id)
+                        || (s.reserve.is_some() && Formation::of(id) != Formation::NcrSupply)
+                })
+            })
             || w.stock.iter().any(|&s| s > CAP)
             || w.retail
                 .due

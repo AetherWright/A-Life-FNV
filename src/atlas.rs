@@ -32,12 +32,28 @@ pub enum ItemKind {
     Ammo,
     Misc,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HubRoute {
+    pub next: u16,
+    pub distance: u32,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Logistics {
+    pub component: u16,
+    pub cut: bool,
+    pub bridge_end: bool,
+    // Nearby explicitly factioned exterior actors, known merchant bases,
+    // linked doors. These are static evidence, not current ownership.
+    pub evidence: [u16; 4],
+    pub hubs: [Option<HubRoute>; TOWNS.len()],
+}
 #[derive(Default, Debug)]
 pub struct Atlas {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub items: Vec<(u32, ItemKind)>,
     pub profiles: [Option<Profile>; ROADS.len()],
+    pub logistics: Vec<Logistics>,
 }
 struct Reader<'a>(&'a [u8]);
 impl Reader<'_> {
@@ -76,7 +92,8 @@ impl Atlas {
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
-        if r.u8()? != 1 {
+        let version = r.u8()?;
+        if !matches!(version, 1 | 2) {
             return None;
         }
         let (n, e, i, p) = (
@@ -156,7 +173,85 @@ impl Atlas {
             }
             out.profiles[index] = Some(profile);
         }
+        if version == 2 {
+            for _ in 0..n {
+                let component = r.u16()?;
+                let flags = r.u8()?;
+                if component as usize >= n || flags > 3 {
+                    return None;
+                }
+                let evidence = [r.u16()?, r.u16()?, r.u16()?, r.u16()?];
+                let mut hubs = [None; TOWNS.len()];
+                for route in &mut hubs {
+                    let (next, distance) = (r.u16()?, r.u32()?);
+                    if next == u16::MAX {
+                        if distance != 0 {
+                            return None;
+                        }
+                    } else {
+                        if next as usize >= n {
+                            return None;
+                        }
+                        *route = Some(HubRoute { next, distance });
+                    }
+                }
+                out.logistics.push(Logistics {
+                    component,
+                    cut: flags & 1 != 0,
+                    bridge_end: flags & 2 != 0,
+                    evidence,
+                    hubs,
+                });
+            }
+            // Build adjacency once: scanning every edge for all next hops
+            // costs too much guest fuel on a real map.
+            let mut links = vec![Vec::new(); n];
+            for e in &out.edges {
+                let (a, b) = (e.a as usize, e.b as usize);
+                if out.logistics[a].component != out.logistics[b].component {
+                    return None;
+                }
+                links[a].push((b, e.length));
+                links[b].push((a, e.length));
+            }
+            let mut roots = [None; TOWNS.len()];
+            // Each step must be an actual graph edge with a strictly
+            // decreasing distance. Reject an invented or cyclic jump.
+            for (i, row) in out.logistics.iter().enumerate() {
+                let closest = row
+                    .hubs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(h, r)| r.map(|r| (r.distance, h as u8)))
+                    .min();
+                if closest != out.nodes[i].hub.map(|h| (out.nodes[i].hub_distance, h)) {
+                    return None;
+                }
+                for (h, route) in row.hubs.iter().enumerate() {
+                    let Some(route) = route else { continue };
+                    let j = route.next as usize;
+                    if j == i {
+                        if route.distance != 0 || roots[h].replace(i).is_some() {
+                            return None;
+                        }
+                    } else {
+                        let next = &out.logistics[j];
+                        let next_distance = next.hubs[h]?.distance;
+                        if next.component != row.component
+                            || !links[i].iter().any(|&(b, w)| {
+                                b == j && next_distance.checked_add(w) == Some(route.distance)
+                            })
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
         r.0.is_empty().then_some(out)
+    }
+    pub fn route_to_hub(&self, node: usize, hub: usize) -> Option<HubRoute> {
+        *self.logistics.get(node)?.hubs.get(hub)?
     }
     pub fn item(&self, local: u32) -> Option<ItemKind> {
         self.items
@@ -184,8 +279,20 @@ impl Atlas {
                 || "no confirmed hub connection".into(),
                 |h| format!("{} {} units by graph", TOWNS[h as usize].0, n.hub_distance),
             );
+            let detail=self.logistics.get(index).map_or_else(String::new, |l| {
+                format!(" | component {}{}{} | exterior NCR {} Legion {} vendor {} doors {} | {} reachable hubs",
+                    l.component, if l.cut {" cut-node"} else {""}, if l.bridge_end {" bridge-end"} else {""},
+                    l.evidence[0], l.evidence[1], l.evidence[2], l.evidence[3], l.hubs.iter().flatten().count())
+            });
+            let hop = n
+                .hub
+                .and_then(|h| self.route_to_hub(index, h as usize))
+                .filter(|r| r.next as usize != index)
+                .map_or_else(String::new, |r| {
+                    format!(" | next: {}", self.nodes[r.next as usize].name)
+                });
             format!(
-                "Node {index} {} | marker {:06X} | cell {:06X} | type {} | {} links | {hub}",
+                "Node {index} {} | marker {:06X} | cell {:06X} | type {} | {} links | {hub}{detail}{hop}",
                 n.name,
                 n.id,
                 n.cell,
@@ -193,8 +300,20 @@ impl Atlas {
                 self.neighbors(index).count()
             )
         } else {
+            let detail = if self.logistics.is_empty() {
+                String::new()
+            } else {
+                let components = self
+                    .logistics
+                    .iter()
+                    .map(|l| l.component)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
+                let cuts = self.logistics.iter().filter(|l| l.cut).count();
+                format!(" | {components} components | {cuts} cut-nodes | hub routes baked")
+            };
             format!(
-                "Atlas: {} reachable markers | {} connections | {} item IDs | {} lane profiles",
+                "Atlas: {} reachable markers | {} connections | {} item IDs | {} lane profiles{detail}",
                 self.nodes.len(),
                 self.edges.len(),
                 self.items.len(),

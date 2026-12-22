@@ -228,8 +228,12 @@ impl Market {
             selected: [None; 4],
             offer: Offer::default(),
             faulted: false,
-            notice: "Select a stack, then add it to your offer or request. Exchange commits both."
-                .into(),
+            notice: if Formation::of(id) == Formation::NcrSupply {
+                "Select goods to exchange. Uniforms, helmets and arms are reserved for NCR issue."
+            } else {
+                "Select a stack, then add it to your offer or request. Exchange commits both."
+            }
+            .into(),
         };
         s.refresh();
         if let Err(e) = s.render() {
