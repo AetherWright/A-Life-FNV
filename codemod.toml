@@ -1,11 +1,11 @@
 id = "alife-fnv"
 name = "A-Life FNV | Caravans and shared simulation"
-version = "0.9.0"
+version = "0.10.0"
 api = "0.3"
 runtime = "wasm"
 component = "mod.wasm"
 authors = ["AetherWright"]
 license = "All rights reserved"
 description = "Mojave road traders, NCR supply convoys, passing faction patrols and off-screen raids."
-permissions = ["interop.call", "events", "world.sim", "save", "game.read", "game.write", "script.functions", "content.define", "ai.control", "dialogue.write"]
+permissions = ["interop.call", "events", "world.sim", "save", "game.read", "game.write", "script.functions", "content.define", "ai.control", "dialogue.write", "ui", "config"]
 function-prefix = "ALife_"

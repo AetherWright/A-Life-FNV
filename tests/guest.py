@@ -23,6 +23,8 @@ days = 0.0
 menu = False
 limit = 12
 serial = 0
+settings_values = {"live_party_limit":1, "native_pathing":False} if "--quiet" in sys.argv else {}
+notices = []
 
 
 def register(spec, owner=CORE):
@@ -130,6 +132,9 @@ calls = {
     "time-scale": lambda: 30.0,
     "game-days-passed": lambda: days,
     "in-menu-mode": lambda: menu,
+    "get-int": settings_values.get,
+    "get-bool": settings_values.get,
+    "show-message": notices.append,
 }
 
 config = Config()
@@ -198,6 +203,136 @@ if split:
     ]:
         result = workers[PATROLS]("on-interop-call", caller, "traffic_v1", body)
         assert result.code == reason
+
+# Production integration tests with separate merchant inventories and observed
+# actor poses. This exercises the actual component exports, not a scripted
+# recreation of A-Life's algorithms.
+if "--pool" in sys.argv:
+    import math
+    ctx = record(calling_ref=None,self_ref=None,unit="console")
+    def cmd(n, arg=None):
+        return invoke("call-function",n,[] if arg is None else [Variant("int",arg)],ctx).payload
+    def tick(n=1):
+        for _ in range(n): event("tick",0.5)
+    def config_set(key,value):
+        settings_values[key] = value
+        invoke("on-config-changed",key)
+    def fresh():
+        global days
+        days = 0.0
+        road.mojave = False
+        road.terrain = None
+        road.buffered = None
+        road.range = 300.
+        road.actual_poses = False
+        road.player = record(x=-71680.,y=2048.,z=8370.)
+        event("new-game")
+        tick()
+        assert not road.actors and "12/12 virtual parties" in cmd(7),cmd(7)
+    limit = 0
+    fresh()
+    assert not agents
+    # Even a quota exhausted by other mods cannot prevent virtual simulation.
+    config_set("debug_markers",True)
+    tick()
+    assert not agents and "12/12 virtual parties" in cmd(7),cmd(7)
+    limit = 12
+    tick(2)
+    assert len(agents)==12 and all(getattr(a,"agent-key").startswith("alife-debug-") for a in agents.values())
+    config_set("debug_markers",False)
+    tick()
+    assert not agents and "12/12 virtual parties" in cmd(7)
+    limit = 0
+
+    # Two independently owned merchants; a dialogue on the first cannot
+    # change the second's stock. Shrinking the configured cap drains naturally.
+    config_set("live_party_limit",2)
+    config_set("replacement_hours",1)
+    assert "queued" in cmd(9,0)
+    road.mojave=True
+    road.terrain=8364.
+    tick(4)
+    first=road.trader
+    assert len(road.actors)==2
+    road.player.x += 600
+    assert "queued" in cmd(9,4)
+    tick(4)
+    second=road.trader
+    assert first!=second and len(road.actors)==6 and len(set(road.actors.values()))==6,cmd(7)
+    assert "live 2/2" in cmd(7),cmd(7)
+    assert road.merchant_stocks[first][0x151A3]==6 and road.merchant_stocks[second][0x151A3]==12
+    reply=invoke("on-dialogue-choice",record(npc=first,node_id="alife_stop",choice_id="water",check_passed=True))
+    assert "Bought" in reply.text and road.merchant_stocks[first][0x151A3]==5 and road.merchant_stocks[second][0x151A3]==12
+    config_set("live_party_limit",1)
+    tick(2)
+    assert len(road.actors)==6 and "live 2/1" in cmd(7),cmd(7)
+    event("death",record(actor=first,killer=None))
+    tick(2)
+    assert "replacement due" in cmd(8,0)
+    assert road.merchant_stocks[second][0x151A3]==12
+    old=json.loads(saved["mojave"])
+    assert old["replacement_at"][0]==6 and old["parties"][0]["cargo"]==0
+    # Retire first, then load the replacement from its source after an hour.
+    cmd(10)
+    road.mojave=False
+    tick(2)
+    assert not road.actors and not road.confidence
+    event("game-loaded")
+    tick()
+    assert "replacement due" in cmd(8,0)
+    days=6.01/144
+    tick(2)
+    assert "replacement due" not in cmd(8,0),cmd(8,0)
+    assert not agents
+
+    # Real native move orders to a far target; follow the caravan through
+    # multiple segments without removing/recreating its leader. At the true
+    # destination, the same actor loiters and departs on another road.
+    fresh()
+    config_set("native_pathing",True)
+    config_set("hub_stop_minutes",60)
+    dx,dy=4/math.hypot(4,14),-14/math.hypot(4,14)
+    road.player=record(x=-71680.+8200*dx,y=2048.+8200*dy,z=8370.)
+    road.mojave=True
+    road.terrain=8364.
+    road.buffered=102
+    road.range=None
+    road.actual_poses=True
+    tick(4)
+    assert len(road.actors)==2 and "native-heading" in cmd(7),cmd(7)
+    first=road.trader
+    assert road.merchant_stocks[first][0x151A3]==6
+    start=road.starts[first]
+    first_goal=next(p for a,p in reversed(road.moves) if a==first)
+    assert math.hypot(first_goal.x-road.player.x,first_goal.y-road.player.y)>8000
+    for i in range(12):
+        goal=next(p for a,p in reversed(road.moves) if a==first)
+        road.poses[first]=goal
+        road.player=record(x=goal.x-200*dx,y=goal.y-200*dy,z=goal.z)
+        tick(2)
+        assert first in road.actors,cmd(7)
+        if "loitering at Primm" in cmd(7): break
+    assert "loitering at Primm" in cmd(7),cmd(7)
+    assert len(road.actors)==2 and road.sandboxes[-1][0]==first
+    assert road.merchant_stocks[first][0x151A3]==0
+    assert json.loads(saved["mojave"])["stats"]["delivered"]==6
+    for step in range(1,6):
+        days=(step+.01)/144
+        tick(2)
+        assert "loitering" in cmd(7),cmd(7)
+    days=6.01/144
+    tick(2)
+    assert first in road.actors and "loitering" not in cmd(7),cmd(7)
+    assert "continuing road" in cmd(7),cmd(7)
+    # Walking onward without the player following takes us out of the bubble.
+    goal=next(p for a,p in reversed(road.moves) if a==first)
+    road.poses[first]=goal
+    if math.hypot(goal.x-road.player.x,goal.y-road.player.y)<8800:
+        road.player.x -= 14000
+    tick(3)
+    assert first not in road.actors and not agents,cmd(7)
+    print(f"Pool, settings, replacement and native lifecycle passed. Peak shared fuel = {max(fuel):,}")
+    sys.exit(0)
 
 # Run against the shipping build; no simulator handles may be registered.
 # Legacy renderer tests below use an explicitly enabled development feature.
@@ -411,7 +546,7 @@ wagon().state = "materialized-online"
 road.visible = False
 tick(18)
 assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
-assert "0.9.0" in status_text() and "trader alias escort alias" in status_text()
+assert "0.10.0" in status_text() and "trader alias escort alias" in status_text()
 assert road.confidence == dict.fromkeys(road.actors, 4)
 guard = next(a for a in road.actors if a != road.trader)
 alias = road.aliases[road.trader]

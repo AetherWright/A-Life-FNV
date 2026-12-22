@@ -1,4 +1,4 @@
-//! One live roadside stop. Never infer ownership from a vanilla NPC's name,
+//! A bounded pool of independently owned live roadside groups. Never infer ownership from a vanilla NPC's name,
 //! position or template. A spawned alias and a live engine ref can differ.
 use super::*;
 use nvforever_codemod::{
@@ -54,19 +54,28 @@ struct Templates {
     stimpak: u32,
 }
 
+fn baked_id(slot: u8, kind: &str) -> Result<u32> {
+    let id = crate::routes::baked_form(survey::bake(), slot).ok_or("No catalog entry")?;
+    resolve(id, kind)
+}
+
 fn named(name: &str, kind: &str) -> Result<u32> {
     forms::by_editor_id(name)
         .filter(|&id| forms::form_type(id).is_ok_and(|s| s == kind))
         .ok_or_else(|| format!("Missing {kind} {name}"))
 }
 
-fn define(owned: &mut Resources, formation: Formation) -> Result<Templates> {
-    let water = resolve(WATER, "ALCH")?;
-    let stimpak = resolve(STIMPAK, "ALCH")?;
+fn define(owned: &mut Resources, formation: Formation, id: usize) -> Result<Templates> {
+    let water = baked_id(2, "ALCH").or_else(|_| resolve(WATER, "ALCH"))?;
+    let stimpak = baked_id(3, "ALCH").or_else(|_| resolve(STIMPAK, "ALCH"))?;
     let (faction, leader, escort, key, title, second) = match formation {
         Formation::Civilian => {
             let f = content::define_faction(&FactionDef {
-                key: "alife_caravan".into(),
+                key: if cfg!(feature = "debug-proxies") {
+                    "alife_caravan".into()
+                } else {
+                    format!("alife_caravan_{id}")
+                },
                 name: "Mojave Road Traders".into(),
                 hidden: true,
                 relations: vec![],
@@ -75,16 +84,19 @@ fn define(owned: &mut Resources, formation: Formation) -> Result<Templates> {
             owned.0.push(f.handle);
             (
                 f.form_id,
-                resolve(MERCHANT, "NPC_")?,
-                resolve(GUARD, "NPC_")?,
+                baked_id(0, "NPC_").or_else(|_| resolve(MERCHANT, "NPC_"))?,
+                baked_id(1, "NPC_").or_else(|_| resolve(GUARD, "NPC_"))?,
                 "civil",
                 "Road Trader",
                 "Caravan Escort",
             )
         }
         Formation::NcrSupply | Formation::NcrPatrol => {
-            let f = named("NCRFactionNV", "FACT").or_else(|_| resolve(0x000A_46E7, "FACT"))?;
-            let soldier = named("LvlNCRTrooper", "NPC_")
+            let f = baked_id(4, "FACT")
+                .or_else(|_| named("NCRFactionNV", "FACT"))
+                .or_else(|_| resolve(0x000A_46E7, "FACT"))?;
+            let soldier = baked_id(5, "NPC_")
+                .or_else(|_| named("LvlNCRTrooper", "NPC_"))
                 .or_else(|_| resolve(0x0015_43E0, "NPC_"))
                 .or_else(|_| named("LvlNCRTrooperGun", "NPC_"))
                 .or_else(|e| {
@@ -101,7 +113,7 @@ fn define(owned: &mut Resources, formation: Formation) -> Result<Templates> {
             if formation.merchant() {
                 (
                     f,
-                    resolve(MERCHANT, "NPC_")?,
+                    baked_id(0, "NPC_").or_else(|_| resolve(MERCHANT, "NPC_"))?,
                     soldier,
                     "supply",
                     "NCR Quartermaster",
@@ -119,9 +131,9 @@ fn define(owned: &mut Resources, formation: Formation) -> Result<Templates> {
             }
         }
         Formation::LegionPatrol => {
-            let soldier = named("LvlLegionRaiderMelee", "NPC_")?;
+            let soldier = baked_id(7, "NPC_").or_else(|_| named("LvlLegionRaiderMelee", "NPC_"))?;
             (
-                named("VCaesarsLegionFaction", "FACT")?,
+                baked_id(6, "FACT").or_else(|_| named("VCaesarsLegionFaction", "FACT"))?,
                 soldier,
                 soldier,
                 "legion",
@@ -133,7 +145,11 @@ fn define(owned: &mut Resources, formation: Formation) -> Result<Templates> {
     };
     let mut clone = |base, key: &str, name: &str| -> Result<u32> {
         let form = content::define_npc(&NpcDef {
-            key: key.into(),
+            key: if cfg!(feature = "debug-proxies") {
+                key.into()
+            } else {
+                format!("{key}_{id}")
+            },
             name: name.into(),
             clone_from: Some(base),
             race: None,
@@ -411,6 +427,11 @@ struct Stop {
     corpse_age: u16,
     natural: bool,
     long_pass: bool,
+    continuous: bool,
+    hub_until: Option<u64>,
+    last_step: Option<Vec3>,
+    retry_at: u16,
+    stalls: u8,
     spawn_range: f32,
     pause: u8,
     trader: Member,
@@ -440,9 +461,17 @@ impl Stop {
         self.trader.fighting() || self.guard.fighting() || self.extras.iter().any(Member::fighting)
     }
 
+    fn morale(&self) -> String {
+        if cfg!(feature = "debug-proxies") {
+            MORALE.into()
+        } else {
+            format!("{MORALE}-{}", self.id)
+        }
+    }
+
     fn release(&mut self) {
         self.orders.release();
-        if let Err(e) = mod_scope::clear_layer(MORALE) {
+        if let Err(e) = mod_scope::clear_layer(&self.morale()) {
             log::write(log::Level::Warn, &e.message);
         }
         self.shop.release();
@@ -451,8 +480,15 @@ impl Stop {
 
     fn station(&mut self) -> Result<()> {
         if !self.trader.dead() {
-            let order = if self.pause > 0 || self.walk.bends.is_empty() {
+            let order = if self.pause > 0 {
                 ai_patrols::order_guard(self.trader.alias, self.pos, 128.)
+            } else if self.walk.bends.is_empty() {
+                if self.continuous {
+                    ai_patrols::order_sandbox(self.trader.alias, self.pos, 256.)
+                        .or_else(|_| ai_patrols::order_guard(self.trader.alias, self.pos, 128.))
+                } else {
+                    ai_patrols::order_guard(self.trader.alias, self.pos, 128.)
+                }
             } else {
                 if self.age > 0 {
                     let at = self
@@ -499,7 +535,7 @@ impl Stop {
     fn register(&mut self, t: &Templates, w: &World) -> Result<()> {
         let trader = self.trader.alias;
         let layer = LayerSpec {
-            name: MORALE.into(),
+            name: self.morale(),
             priority: 10,
             weight: 1.,
             mode: BlendMode::Override,
@@ -516,8 +552,8 @@ impl Stop {
             item: t.stimpak,
             count: 1,
         }];
-        for (edid, amount) in [("Ammo9mm", 24), ("Ammo556mm", 18)] {
-            if let Ok(item) = named(edid, "AMMO") {
+        for (slot, edid, amount) in [(8, "Ammo9mm", 24), (9, "Ammo556mm", 18)] {
+            if let Ok(item) = baked_id(slot, "AMMO").or_else(|_| named(edid, "AMMO")) {
                 stock.push(VendorItem {
                     item,
                     count: amount,
@@ -726,6 +762,9 @@ impl Stop {
         if self.trader.dead() {
             self.close_shop();
             w.remaining_shipment(self.id, 0);
+            if !cfg!(feature = "debug-proxies") {
+                w.destroy_party(self.id, settings::get().replacement_steps);
+            }
         } else if Formation::of(self.id).merchant() {
             if let Some(id) = self.trader.live.filter(|&id| !refs::is_disabled(id)) {
                 self.supplies.load(id);
@@ -745,7 +784,7 @@ impl Stop {
         self.feedback.clone()
     }
 
-    fn check(&mut self, w: &mut World) -> Result<bool> {
+    fn check(&mut self, w: &mut World, survey: &survey::Survey) -> Result<bool> {
         self.scan();
         self.reconcile(w);
         let dist = self.range();
@@ -781,6 +820,9 @@ impl Stop {
             if self.corpse_age >= 240 {
                 return Ok(false);
             }
+        }
+        if self.continuous && !fighting && self.last_enemy.is_none() && !self.trader.dead() {
+            return self.continue_walk(w, survey, dist);
         }
         if !fighting
             && self.last_enemy.is_none()
@@ -836,10 +878,154 @@ impl Stop {
                 }
                 && !self.trader.live.is_some_and(refs::is_disabled)))
     }
+    /// Native travel has no arbitrary visibility timeout. Reach the edge, or
+    /// select another loaded target as the player follows. At a true hub,
+    /// loiter and process exactly one strategic arrival/departure.
+    fn continue_walk(&mut self, w: &mut World, survey: &survey::Survey, dist: f32) -> Result<bool> {
+        if self.pause > 0 {
+            self.pause -= 1;
+            if self.pause == 0 {
+                self.orders.release();
+                self.station()?;
+            }
+            return Ok(true);
+        }
+        self.age = self.age.wrapping_add(1);
+        let Some(at) = self.trader.live.and_then(|id| refs::position(id).ok()) else {
+            // A delayed 3D bind must not hold a pool slot forever.
+            return Ok(self.age < 480);
+        };
+        if self.trader.live.is_some_and(refs::is_disabled) {
+            return Ok(false);
+        }
+        self.pos = at;
+        let here = refs::position(refs::player()).map_err(message)?;
+        let p = w.parties[self.id];
+        if self.natural && self.hub_until.is_none() {
+            if let Some(t) = navigation::observed_fraction(p, survey.get(p), at) {
+                w.observe_progress(self.id, t);
+            }
+        }
+        if let Some(until) = self.hub_until {
+            if !self.natural || w.cursor < until {
+                return Ok(true);
+            }
+            let old = w.parties[self.id].cargo;
+            if !w.live_departure(self.id) {
+                return Ok(true);
+            }
+            if Formation::of(self.id).merchant() {
+                let new = w.parties[self.id].cargo.saturating_sub(old);
+                let loaded = self.supplies.restock(new);
+                w.refund_live_load(self.id, new - loaded);
+            }
+            self.hub_until = None;
+            self.walk = navigation::Walk::default();
+            self.retry_at = self.age;
+            self.feedback = "departing hub".into();
+        }
+
+        let reached = self
+            .walk
+            .bends
+            .last()
+            .is_some_and(|&p| distance(at, p) < 150.);
+        if reached && self.walk.terminal {
+            if self.natural {
+                let (_, to) = w.parties[self.id].endpoints();
+                let transferred = if Formation::of(self.id).merchant() {
+                    let want = w.parties[self.id].cargo.min(CAP - w.stock[to]);
+                    self.supplies.offload(want)
+                } else {
+                    0
+                };
+                let dwell = settings::get().hub_steps;
+                w.live_arrival(self.id, transferred, dwell);
+                self.hub_until = Some(w.cursor.saturating_add(dwell));
+                self.feedback = format!(
+                    "loitering at {} for {} game minutes",
+                    TOWNS[to].0,
+                    dwell * 10
+                );
+            } else {
+                self.hub_until = Some(u64::MAX);
+                self.feedback = "test reached destination".into();
+            }
+            self.walk = navigation::Walk::default();
+            self.orders.release();
+            self.station()?;
+            return Ok(true);
+        }
+        if reached && dist >= fleet::PRELOAD - 512. {
+            return Ok(false);
+        }
+        let mut stalled = false;
+        if self.age.is_multiple_of(20) {
+            stalled = self
+                .last_step
+                .replace(at)
+                .is_some_and(|p| distance(at, p) < 60.);
+            self.stalls = if stalled {
+                self.stalls.saturating_add(1)
+            } else {
+                0
+            };
+        }
+        if stalled && self.stalls >= 4 && dist < fleet::PRELOAD - 512. {
+            self.stalls = 0;
+            self.walk = navigation::Walk::default();
+            self.retry_at = self.age.wrapping_add(20);
+            self.orders.release();
+            self.station()?;
+            self.feedback = "exploring nearby while waiting for a new route".into();
+            return Ok(true);
+        }
+        if reached
+            || (self.walk.bends.is_empty() && self.age.wrapping_sub(self.retry_at) < 32768)
+            || stalled
+        {
+            let p = w.parties[self.id];
+            let segment = if stalled {
+                if self.stalls >= 3 {
+                    1800.
+                } else {
+                    4000.
+                }
+            } else {
+                22000.
+            };
+            match navigation::native_goal(here, at, p, survey.get(p), segment) {
+                Ok(mut next) => {
+                    if survey.is_baked(p.road) && next.mode == "road+native" {
+                        next.mode = "baked+native";
+                    }
+                    self.walk = next;
+                    self.orders.release();
+                    self.station()?;
+                    self.feedback = if stalled {
+                        "retrying native walk".into()
+                    } else {
+                        "continuing road".into()
+                    };
+                }
+                Err(_) => {
+                    if dist >= fleet::PRELOAD - 512. {
+                        return Ok(false);
+                    }
+                    self.walk = navigation::Walk::default();
+                    self.retry_at = self.age.wrapping_add(20);
+                    self.orders.release();
+                    self.station()?;
+                    self.feedback = "waiting for onward terrain".into();
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[derive(Default)]
-pub(super) struct Roadside {
+struct Lane {
     templates: std::collections::BTreeMap<Formation, Templates>,
     passing: bool,
     distant: bool,
@@ -853,7 +1039,7 @@ pub(super) struct Roadside {
     end: bool,
 }
 
-impl Roadside {
+impl Lane {
     pub fn id(&self) -> Option<usize> {
         self.stop.as_ref().map(|s| s.id)
     }
@@ -861,7 +1047,9 @@ impl Roadside {
     pub fn status(&self) -> String {
         if let Some(s) = &self.stop {
             let kind = Formation::of(s.id);
-            let mode = if s.walk.bends.is_empty() {
+            let mode = if s.hub_until.is_some() {
+                "hub"
+            } else if s.walk.bends.is_empty() {
                 "stop"
             } else if s.pause > 0 {
                 "paused"
@@ -1186,7 +1374,7 @@ impl Roadside {
             return;
         }
         if let Some(s) = &mut self.stop {
-            let result = s.check(w);
+            let result = s.check(w, survey);
             match result {
                 Ok(true) => (),
                 Ok(false) => self.finish("Caravan returned to its route"),
@@ -1360,8 +1548,9 @@ impl Roadside {
     ) -> Result<()> {
         let p = w.parties[id];
         let long_pass = self.request.is_none() || self.distant;
+        let continuous = long_pass && settings::get().native && !cfg!(feature = "debug-proxies");
         let (points, actor_cell, mut walk) = if self.request.is_none() || self.passing {
-            navigation::passage(here, cell, anchor, p, survey.get(p), !long_pass)?
+            navigation::passage(here, cell, anchor, p, survey.get(p), !long_pass, continuous)?
         } else {
             (
                 positions(here, anchor).ok_or("No safe ground for escort")?,
@@ -1380,13 +1569,14 @@ impl Roadside {
             walk.mode = match walk.mode {
                 "recorded" => "baked",
                 "recorded+mesh" => "baked+mesh",
+                "road+native" => "baked+native",
                 other => other,
             };
         }
         let formation = Formation::of(id);
         if let std::collections::btree_map::Entry::Vacant(slot) = self.templates.entry(formation) {
             let mut resources = Resources::default();
-            let t = define(&mut resources, formation).inspect_err(|_| resources.release())?;
+            let t = define(&mut resources, formation, id).inspect_err(|_| resources.release())?;
             self.forms.0.append(&mut resources.0);
             slot.insert(t);
         }
@@ -1421,6 +1611,11 @@ impl Roadside {
             corpse_age: 0,
             natural: self.request.is_none(),
             long_pass,
+            continuous,
+            hub_until: None,
+            last_step: None,
+            retry_at: 0,
+            stalls: 0,
             spawn_range: distance(points[0], here),
             pause: 0,
             shop: Resources::default(),
@@ -1454,5 +1649,268 @@ impl Roadside {
         );
         self.stop = Some(stop);
         Ok(())
+    }
+}
+
+/// Every lane owns its own dynamic forms, aliases, dialogue nodes and AI layer.
+/// The debug-proxies feature keeps the original one-lane behavior for regression tests.
+pub(super) struct Roadside {
+    lanes: [Lane; 9],
+    last_attempt: Option<usize>,
+    global_cooldown: u8,
+    note: String,
+}
+
+impl Default for Roadside {
+    fn default() -> Self {
+        Self {
+            lanes: std::array::from_fn(|_| Lane::default()),
+            last_attempt: None,
+            global_cooldown: 0,
+            note: String::new(),
+        }
+    }
+}
+
+impl Roadside {
+    fn index(id: usize) -> usize {
+        if cfg!(feature = "debug-proxies") {
+            0
+        } else {
+            id
+        }
+    }
+
+    pub fn held_mask(&self) -> u16 {
+        self.lanes
+            .iter()
+            .filter_map(Lane::id)
+            .fold(0, |mask, id| mask | (1 << id))
+    }
+    pub fn live_count(&self) -> usize {
+        self.lanes.iter().filter(|l| l.stop.is_some()).count()
+    }
+    fn busy_count(&self) -> usize {
+        self.lanes.iter().filter(|l| l.busy()).count()
+    }
+    pub fn busy(&self) -> bool {
+        self.busy_count() != 0
+    }
+    pub fn held(&self, id: usize) -> bool {
+        id < 9 && self.lanes[Self::index(id)].held(id)
+    }
+    pub fn suppress(&mut self, id: usize, pos: [f32; 2], can_stop: bool) -> bool {
+        id < 9 && self.lanes[Self::index(id)].suppress(id, pos, can_stop)
+    }
+    pub fn status(&self) -> String {
+        if self.busy() {
+            self.lanes
+                .iter()
+                .filter(|l| l.busy())
+                .map(Lane::status)
+                .collect::<Vec<_>>()
+                .join(" || ")
+        } else if cfg!(feature = "debug-proxies") {
+            self.lanes[0].status()
+        } else if self.note.is_empty() {
+            "watching the roads".into()
+        } else {
+            self.note.clone()
+        }
+    }
+    pub fn meet(&mut self, id: usize, w: &World, passing: bool, distant: bool) -> String {
+        if cfg!(feature = "debug-proxies") {
+            return self.lanes[0].meet(id, w, passing, distant);
+        }
+        if id >= 9 {
+            return "Use ALife_Pass 0 through 8".into();
+        }
+        let i = Self::index(id);
+        if self.lanes[i].busy() || self.busy_count() >= settings::get().limit {
+            return self.status();
+        }
+        // Only one explicit staging request at a time. Existing groups continue.
+        if self.lanes.iter().any(|l| l.request.is_some()) {
+            return self.status();
+        }
+        self.lanes[i].meet(id, w, passing, distant)
+    }
+    pub fn end(&mut self) {
+        self.global_cooldown = 10;
+        for lane in &mut self.lanes {
+            if lane.busy() || cfg!(feature = "debug-proxies") {
+                lane.end();
+            }
+        }
+    }
+    pub fn reset(&mut self) {
+        for lane in &mut self.lanes {
+            lane.reset();
+        }
+        *self = Self::default();
+    }
+    pub fn reconcile(&mut self, w: &mut World) {
+        for lane in &mut self.lanes {
+            lane.reconcile(w);
+        }
+    }
+    pub fn loaded(&mut self, id: u32) {
+        for lane in &mut self.lanes {
+            lane.loaded(id);
+        }
+    }
+    pub fn defend(&mut self, target: u32, attacker: Option<u32>, fatal: bool) {
+        for lane in &mut self.lanes {
+            lane.defend(target, attacker, fatal);
+        }
+    }
+    fn trader_lane(&mut self, target: Option<u32>) -> Option<&mut Lane> {
+        if let Some(id) = target {
+            self.loaded(id);
+            self.lanes
+                .iter_mut()
+                .find(|l| l.stop.as_ref().is_some_and(|s| s.trader.matches(id)))
+        } else {
+            // The console acts on the nearest live merchant, not an arbitrary
+            // party in the pool. Activation/dialogue are always routed by ref.
+            self.lanes
+                .iter_mut()
+                .filter(|l| {
+                    l.stop
+                        .as_ref()
+                        .is_some_and(|s| Formation::of(s.id).merchant() && !s.trader.dead())
+                })
+                .min_by(|a, b| {
+                    a.stop
+                        .as_ref()
+                        .unwrap()
+                        .range()
+                        .total_cmp(&b.stop.as_ref().unwrap().range())
+                })
+        }
+    }
+    pub fn buy(&mut self, world: Option<&mut World>, item: i32) -> String {
+        if cfg!(feature = "debug-proxies") {
+            return self.lanes[0].buy(world, item);
+        }
+        self.trader_lane(None)
+            .map_or_else(|| "No active shop".into(), |l| l.buy(world, item))
+    }
+    pub fn request_trade(&mut self, target: Option<u32>, talk: bool) -> String {
+        if cfg!(feature = "debug-proxies") {
+            return self.lanes[0].request_trade(target, talk);
+        }
+        self.trader_lane(target).map_or_else(
+            || "No living trader".into(),
+            |l| l.request_trade(target, talk),
+        )
+    }
+    pub fn dialogue(
+        &mut self,
+        world: Option<&mut World>,
+        e: DialogueChoiceEvent,
+    ) -> DialogueResponse {
+        if cfg!(feature = "debug-proxies") {
+            return self.lanes[0].dialogue(world, e);
+        }
+        match self.trader_lane(Some(e.npc)) {
+            Some(l) => l.dialogue(world, e),
+            None => DialogueResponse {
+                next_node_id: String::new(),
+                text: String::new(),
+                choices: vec![],
+                close: true,
+                audio_asset: None,
+                duration_secs: 0.,
+            },
+        }
+    }
+    pub fn travel(&mut self, w: &mut World) {
+        for lane in &mut self.lanes {
+            lane.travel(w);
+        }
+    }
+
+    pub fn tick(
+        &mut self,
+        w: &mut World,
+        agents: &[traffic::Agent],
+        survey: &survey::Survey,
+        fraction: f32,
+    ) {
+        // In the old diagnostic build retain exactly the single-group loop.
+        if cfg!(feature = "debug-proxies") {
+            self.lanes[0].tick(w, agents, survey, fraction);
+            return;
+        }
+        let staged = self.lanes.iter().any(|lane| lane.request.is_some());
+        let mut processed = false;
+        for lane in &mut self.lanes {
+            if lane.busy() || lane.end {
+                let was_live = lane.stop.is_some();
+                let was_requested = lane.request.is_some();
+                lane.tick(w, agents, survey, fraction);
+                if (was_live || !lane.note.is_empty()) && !lane.busy() {
+                    self.note = lane.note.clone();
+                    if was_requested {
+                        self.global_cooldown = self.global_cooldown.max(10);
+                    }
+                }
+                processed = true;
+            } else {
+                lane.cooldown = lane.cooldown.saturating_sub(1);
+            }
+        }
+        let cap = settings::get().limit;
+        if self.global_cooldown > 0 {
+            self.global_cooldown -= 1;
+            return;
+        }
+        if staged || self.busy_count() >= cap || (processed && cap == 1) {
+            return;
+        }
+        // Bound promotion to one attempt per poll. Rotate failures and avoid
+        // spawning an overlapping formation at the same road coordinate.
+        let Ok(here) = refs::position(refs::player()) else {
+            return;
+        };
+        let mut candidates: Vec<_> = agents
+            .iter()
+            .filter(|a| {
+                a.id < 9
+                    && a.online
+                    && !self.lanes[a.id].busy()
+                    && self.lanes[a.id].cooldown == 0
+                    && w.can_stop(a.id)
+                    && !self.lanes.iter().filter_map(|l| l.stop.as_ref()).any(|s| {
+                        let at = s
+                            .trader
+                            .live
+                            .and_then(|id| refs::position(id).ok())
+                            .unwrap_or(s.pos);
+                        distance(at, a.pos) < 420.
+                    })
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            let da = distance(a.pos, here);
+            let db = distance(b.pos, here);
+            (da < MIN_START)
+                .cmp(&(db < MIN_START))
+                .then(da.total_cmp(&db))
+        });
+        let idx = self
+            .last_attempt
+            .and_then(|id| candidates.iter().position(|a| a.id == id))
+            .map_or(0, |i| (i + 1) % candidates.len());
+        let Some(&a) = candidates.get(idx) else {
+            return;
+        };
+        let lane = &mut self.lanes[a.id];
+        lane.tick(w, std::slice::from_ref(a), survey, fraction);
+        self.last_attempt = Some(a.id);
+        if !lane.note.is_empty() {
+            self.note = lane.note.clone();
+        }
     }
 }

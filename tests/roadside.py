@@ -21,11 +21,13 @@ class Road:
         self.visible = True
         self.ref_visible = False
         self.confidence = {}
+        self.layers = {}
         self.attacks = []
         self.cell = 101
         self.dead = set()
         self.combat = set()
         self.stock = {}
+        self.merchant_stocks = {}
         self.kits = {}
         self.bag = {15: 500}
         self.moves = []
@@ -34,6 +36,9 @@ class Road:
         self.mojave = False
         self.pavement = {}
         self.starts = {}
+        self.poses = {}
+        self.actual_poses = False
+        self.sandboxes = []
         self.probe = False
         self.buffered = None
         self.indexed = None
@@ -71,6 +76,8 @@ class Road:
             del self.actors[value]
             del self.aliases[value]
             self.kits.pop(value, None)
+            self.poses.pop(value,None)
+            self.merchant_stocks.pop(value,None)
         elif kind == "runtime-form":
             del self.bases[value]
 
@@ -86,6 +93,7 @@ class Road:
             return Variant("err", record(code="failed", message="guard rejected"))
         live = 0xFF000000 + self.serial
         self.starts[live] = spec.position
+        self.poses[live] = spec.position
         self.actors[live] = spec.base
         self.aliases[live] = live + 0x1000
         handle = self.resource("world-reference", live)
@@ -113,12 +121,13 @@ class Road:
 
     def layer(self, spec, actor, value):
         assert spec.mode == "override" and spec.weight == 1.0
-        assert spec.name == "roadside-confidence" and value == 4
+        assert spec.name.startswith("roadside-confidence") and value == 4
+        self.layers.setdefault(spec.name,set()).add(self.resolve_alias(actor))
         self.confidence[self.resolve_alias(actor)] = value
 
     def clear_layer(self, name):
-        assert name == "roadside-confidence"
-        self.confidence.clear()
+        assert name.startswith("roadside-confidence")
+        for actor in self.layers.pop(name,set()): self.confidence.pop(actor,None)
         return True
 
     def prompt(self, target, name, verb):
@@ -131,6 +140,7 @@ class Road:
         assert getattr(self.bases[self.actors[self.trader]], "clone-from") == 0x15C4DA
         assert getattr(spec, "restock-hours") == 0
         self.stock = {s.item: s.count for s in spec.stock}
+        self.merchant_stocks[self.trader] = self.stock
         return Variant("ok", self.resource("vendor"))
 
     def dialogue(self, target, node, greeting, choices):
@@ -195,7 +205,7 @@ class Road:
         if holder in self.shelves:
             return self.shelves[holder].get(item,0)
         assert self.live(holder) in (20, self.trader) or holder in self.actors
-        return (self.bag if holder == 20 else self.stock if holder == self.trader else self.kits.setdefault(holder, {})).get(item,0)
+        return (self.bag if holder == 20 else self.merchant_stocks.get(holder) if holder in self.merchant_stocks else self.kits.setdefault(holder, {})).get(item,0)
 
     def add(self, holder, item, n, silent):
         if holder in self.shelves:
@@ -209,16 +219,30 @@ class Road:
             return
         if self.fail == "grant" and item != 15 and holder==20:
             return record(code="failed",message="grant failed")
-        bag = self.bag if holder == 20 else self.stock if holder == self.trader else self.kits.setdefault(holder, {})
+        bag = self.bag if holder == 20 else self.merchant_stocks.get(holder) if holder in self.merchant_stocks else self.kits.setdefault(holder, {})
         bag[item] = self.count(holder,item) + n
 
     def remove(self, holder, item, n, silent):
-        assert holder == self.trader or (holder == 20 and item == 15)
-        bag = self.bag if holder==20 else self.stock
+        assert holder in self.merchant_stocks or (holder == 20 and item == 15)
+        bag = self.bag if holder==20 else self.merchant_stocks[holder]
         assert bag[item]>=n
         if self.fail=="debit" and holder==self.trader:
             return record(code="failed",message="debit failed")
         bag[item] -= n
+
+    def position(self,ref):
+        return Variant("ok", self.anchor if ref in (601,602) else self.poses[ref] if self.actual_poses and ref in self.poses else self.pavement.get(ref,self.player))
+
+    def distance(self,a,b):
+        if self.range is not None:
+            return self.range if self.nearby else 8000.
+        import math
+        u,v = self.position(a).payload,self.position(b).payload
+        return math.dist([u.x,u.y,u.z],[v.x,v.y,v.z])
+
+    def sandbox(self,actor,pos,radius):
+        self.sandboxes.append((self.resolve_alias(actor),pos,radius))
+        return self.order(actor)
 
     def imports(self):
         return {
@@ -238,13 +262,13 @@ class Road:
             "add": self.add,
             "remove": self.remove,
             "player": lambda: 20,
-            "position": lambda ref: Variant("ok", self.anchor if ref in (601,602) else self.pavement.get(ref,self.player)),
+            "position": self.position,
             "cell": lambda ref: self.cell if ref == 20 else (self.vendor_cell if ref in self.shelves or ref == 0x404 else 102),
             "sample-terrain-height": lambda x, y: self.terrain,
             "is-dead": lambda a: self.live(a) in self.dead,
             "in-combat": lambda a: self.live(a) in self.combat,
             "is-disabled": lambda ref: False,
-            "distance": lambda a, b: self.range if self.nearby else 8000.,
+            "distance": self.distance,
             "actors-in-radius": self.nearby_ids,
             "refs-in-radius": self.refs_in_radius,
             "set-confidence": self.layer,
@@ -254,6 +278,7 @@ class Road:
             "define-npc": self.define,
             "spawn-world-ref": self.spawn,
             "order-guard": self.order,
+            "order-sandbox": self.sandbox,
             "order-follow": self.order,
             "order-attack": self.attack,
             "start-combat": lambda actor, target: self.fights.append((self.live(actor),target)),

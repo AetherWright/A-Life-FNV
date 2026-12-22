@@ -186,8 +186,46 @@ pub fn baked(road: usize, bytes: &[u8]) -> Option<Trail> {
         }
         data = rest;
     }
-    if !data.is_empty() {
+    if !data.is_empty() && form_catalog(data).is_none() {
         return None;
     }
     Trail::from_bytes(road, target?, if road == 8 { 3.5 } else { 2.5 })
+}
+
+// Local FalloutNV.esm IDs, not load-order-dependent runtime form IDs.
+// A valid optional AFID trailer follows the ten ALR1 lanes.
+fn form_catalog(data: &[u8]) -> Option<impl Iterator<Item = (u8, u32)> + '_> {
+    let body = data.strip_prefix(b"AFID")?;
+    let (&count, rows) = body.split_first()?;
+    if count > 11 || rows.len() != count as usize * 5 {
+        return None;
+    }
+    let mut seen = 0u16;
+    let entries = rows
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .map(|row| (row[0], u32::from_le_bytes(row[1..].try_into().unwrap())));
+    for (slot, id) in entries.clone() {
+        if slot >= 11 || seen & (1 << slot) != 0 || !(1..=0x00ff_ffff).contains(&id) {
+            return None;
+        }
+        seen |= 1 << slot;
+    }
+    Some(entries)
+}
+
+pub fn baked_form(bytes: &[u8], role: u8) -> Option<u32> {
+    let mut data = split_bake(bytes)?.1.strip_prefix(b"ALR1")?;
+    for _ in ROADS {
+        let (count, body) = data.split_at_checked(2)?;
+        let n = u16::from_le_bytes(count.try_into().ok()?) as usize;
+        if n > LIMIT {
+            return None;
+        }
+        data = body.get(n * 12..)?;
+    }
+    form_catalog(data)?
+        .find(|(slot, _)| *slot == role)
+        .map(|(_, id)| id)
 }

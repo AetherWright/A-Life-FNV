@@ -273,3 +273,49 @@ fn roster_capacity_is_stable_and_legacy_cargo_is_not_created() {
         );
     }
 }
+
+#[test]
+fn simultaneous_live_slots_are_held_and_destruction_survives_save() {
+    let mut w = World::new(0);
+    let p0 = w.parties()[0];
+    let p6 = w.parties()[6];
+    w.advance_with_held(2, (1 << 0) | (1 << 6));
+    assert_eq!(w.parties()[0], p0);
+    assert_eq!(w.parties()[6], p6);
+    assert_ne!(w.parties()[1], World::new(0).parties()[1]);
+    w.destroy_party(0, 6);
+    w.destroy_party(6, 6);
+    assert_eq!(w.replacement_due(0), Some(8));
+    assert!(!w.can_stop(0));
+    assert_eq!(w.parties()[0].cargo(), 0);
+    let mut w = World::restore(&w.snapshot()).unwrap();
+    w.advance_with_held(8, 1 << 6);
+    assert!(!w.inactive(0));
+    assert!(w.inactive(6));
+    assert_eq!(w.parties()[0].position(0.), p0.position(0.));
+    w.advance(9);
+    assert!(!w.inactive(6));
+    assert_eq!(w.parties()[6], p6);
+}
+
+#[test]
+fn live_arrival_once_and_dwell_persist_without_live_actors() {
+    let mut w = World::new(0);
+    assert!(w.begin_stop(0));
+    w.observe_progress(0, 0.75);
+    assert!(w.live_arrival(0, 2, 6));
+    assert!(!w.live_arrival(0, 2, 6));
+    assert_eq!(w.stats().delivered, 2);
+    assert_eq!(w.parties()[0].cargo(), 4);
+    assert!(!w.live_departure(0));
+    let arrived = w.parties()[0];
+    let mut w = World::restore(&w.snapshot()).unwrap();
+    w.advance_with_held(5, 1);
+    assert_eq!(w.parties()[0], arrived);
+    assert!(!w.live_departure(0));
+    w.advance_with_held(6, 1);
+    assert!(w.live_departure(0));
+    assert!(!w.live_departure(0));
+    assert_ne!(w.parties()[0], arrived);
+    assert!(!w.can_stop(0));
+}

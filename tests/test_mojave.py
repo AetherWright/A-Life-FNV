@@ -251,6 +251,20 @@ class Graph(unittest.TestCase):
         self.assertTrue(m.route(net, 0, 1, 400)[0])
         self.assertFalse(m.route(net, 0, 1, 400, road_first=True)[0])
 
+    def test_catalog(self):
+        data = fixture()
+        data += group(b"NPC_",0,rec(b"NPC_",0x15C4DA,sub(b"EDID",b"TravelMerchant\0")) + rec(b"NPC_",901,sub(b"EDID",b"LvlNCRTrooper\0")))
+        data += group(b"ALCH",0,rec(b"ALCH",0x151A3,sub(b"EDID",b"Water\0")))
+        # An unrelated record with the right name but wrong type cannot match.
+        data += group(b"QUST",0,rec(b"QUST",902,sub(b"EDID",b"LvlLegionRaiderMelee\0")))
+        g = self.graph(data)
+        self.assertEqual(g["forms"][0]["id"],0x15C4DA)
+        self.assertEqual(g["forms"][2]["id"],0x151A3)
+        self.assertEqual(g["forms"][5]["id"],901)
+        self.assertNotIn(7,g["forms"])
+        payload = m.payload(g)
+        self.assertIn(b"AFID\x03",payload)
+
     def test_template(self):
         with tempfile.TemporaryDirectory() as temp:
             src = Path(temp) / "original.zip"
@@ -258,8 +272,10 @@ class Graph(unittest.TestCase):
             with zipfile.ZipFile(src, "w") as out:
                 for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
                     root = "NVForever/CodeMods/" + name + "/"
-                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.9.0"')
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.10.0"')
                     out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
+            with zipfile.ZipFile(src, "a") as out:
+                out.writestr("NVForever/CodeMods/alife-fnv/config.toml", "[debug_markers]\ntype=\"bool\"\ndefault=false")
             data = m.payload(
                 dict(grids=[(-18, -20, 102)], lanes={1: [(1.0, 2.0, 3.0)]})
             )

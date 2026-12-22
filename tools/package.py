@@ -39,8 +39,8 @@ def main():
                 run("package", module, "--out", str(part))
                 with zipfile.ZipFile(part) as package:
                     base = f"NVForever/CodeMods/{name}/"
-                    entries = ["codemod.toml", "mod.wasm"]
-                    if sorted(package.namelist()) != [base + e for e in entries]:
+                    entries = ["codemod.toml", "mod.wasm"] + (["config.toml"] if name == "alife-fnv" else [])
+                    if sorted(package.namelist()) != sorted(base + e for e in entries):
                         raise RuntimeError(package.namelist())
                     for entry in entries:
                         data = package.read(base + entry)
@@ -59,7 +59,7 @@ def main():
                             compress_type=zipfile.ZIP_DEFLATED,
                         )
         with zipfile.ZipFile(combined) as check:
-            if check.testzip() is not None or len(check.namelist()) != 6:
+            if check.testzip() is not None or len(check.namelist()) != 7:
                 raise RuntimeError("Archive verification failed")
         combined.replace(output)
     print(output)

@@ -172,6 +172,41 @@ impl Supplies {
         Ok(format!("Bought {name} for {cost} caps. {remaining} left."))
     }
 
+    /// Remove a delivered stack before crediting the destination. A partial
+    /// or rejected inventory mutation transfers only the verified amount.
+    pub fn offload(&mut self, want: u8) -> u8 {
+        self.sync();
+        let want = want.min(self.water);
+        let removed = if let Some((id, before)) = self.carrier.zip(self.observed[0]) {
+            let _ = inventory::remove(id, self.items[0], want.into(), true);
+            let after = inventory::count(id, self.items[0]);
+            self.observed[0] = Some(after);
+            before.saturating_sub(after).clamp(0, want.into()) as u8
+        } else {
+            want
+        };
+        self.water -= removed;
+        removed
+    }
+
+    /// A new leg withdraws cargo from a town just once. Return any failed
+    /// addition to the strategic town stock instead of minting phantom goods.
+    pub fn restock(&mut self, amount: u8) -> u8 {
+        if amount == 0 {
+            return 0;
+        }
+        let added = if let Some((id, before)) = self.carrier.zip(self.observed[0]) {
+            let _ = inventory::add(id, self.items[0], amount.into(), true);
+            let after = inventory::count(id, self.items[0]);
+            self.observed[0] = Some(after);
+            after.saturating_sub(before).clamp(0, amount.into()) as u8
+        } else {
+            amount
+        };
+        self.water += added;
+        added
+    }
+
     // Death can arrive twice, or before a live reference is known.
     pub fn unpack(&mut self, body: u32) {
         // Carried stacks are already on the body. Only unpack the fallback.

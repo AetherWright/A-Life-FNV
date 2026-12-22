@@ -202,3 +202,92 @@ impl Traffic {
         self.0.iter().map(|g| g.active).sum()
     }
 }
+
+/// Optional visualization: never read these handles to decide live eligibility.
+/// The abstract tables and worker RPC remain authoritative even if the host
+/// refuses every proxy due to another mod exhausting its WorldSim quota.
+#[derive(Default)]
+pub(super) struct DebugMarkers {
+    enabled: bool,
+    warned: bool,
+    pub count: usize,
+}
+
+impl DebugMarkers {
+    pub fn sync(&mut self, rows: &[Projection]) {
+        if cfg!(feature = "debug-proxies") {
+            return;
+        }
+        use nvforever_codemod::v03::{world_sim, SimAgentKind, SimAgentSpec};
+        let enabled = settings::get().debug;
+        if !enabled && !self.enabled {
+            return;
+        }
+        let agents = world_sim::list_sim_agents();
+        let key = |id| format!("alife-debug-{id:02}");
+        let mut error = None;
+        for a in agents
+            .iter()
+            .filter(|a| a.agent_key.starts_with("alife-debug-"))
+        {
+            if !enabled || !rows.iter().any(|r| key(r.id) == a.agent_key) {
+                if let Err(e) = world_sim::unregister_sim_agent(a.handle) {
+                    error = Some(e.message);
+                }
+            }
+        }
+        self.count = 0;
+        if enabled {
+            for r in rows {
+                let agent_key = key(r.id);
+                let pos = fleet::point(r.pos);
+                let result = if let Some(a) = agents.iter().find(|a| a.agent_key == agent_key) {
+                    world_sim::update_sim_agent(
+                        a.handle,
+                        Some(pos),
+                        Some(&[]),
+                        Some(0.),
+                        Some(r.label.as_bytes()),
+                    )
+                } else {
+                    world_sim::register_sim_agent(&SimAgentSpec {
+                        agent_key,
+                        kind: if r.id < 6 {
+                            SimAgentKind::Caravan
+                        } else {
+                            SimAgentKind::Squad
+                        },
+                        world_id: WASTELAND_NV,
+                        pos,
+                        route: vec![],
+                        speed: 0.,
+                        stream_in_radius: fleet::PRELOAD,
+                        stream_out_radius: fleet::STREAM_OUT,
+                        tick_interval_secs: 60.,
+                        faction_id: None,
+                        actor_form: None,
+                        payload: r.label.as_bytes().to_vec(),
+                    })
+                    .map(|_| ())
+                };
+                match result {
+                    Ok(()) => self.count += 1,
+                    Err(e) => error = Some(e.message),
+                }
+            }
+        }
+        // Keep retrying a failed unregister when debug mode is disabled.
+        self.enabled = enabled || error.is_some();
+        if let Some(e) = error {
+            if !self.warned {
+                log::write(
+                    log::Level::Warn,
+                    &format!("A-Life debug markers unavailable: {e}"),
+                );
+            }
+            self.warned = true;
+        } else {
+            self.warned = false;
+        }
+    }
+}

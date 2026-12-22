@@ -8,12 +8,12 @@ fn main() {
         println!("cargo:rerun-if-changed={}", src.to_string_lossy());
         let data = std::fs::read(src).expect("read ALIFE_ROADS");
         assert!(
-            data.starts_with(b"ALR2") && data.len() <= (184344 + 8 + 8192 * 8),
+            data.starts_with(b"ALR2") && data.len() <= (184344 + 8 + 8192 * 8 + 128),
             "invalid roads.bin"
         );
         slot.extend((data.len() as u32).to_le_bytes());
         slot.extend(data);
     }
-    slot.resize(16 + 4 + (184344 + 8 + 8192 * 8), 0xFE);
+    slot.resize(16 + 4 + (184344 + 8 + 8192 * 8 + 128), 0xFE);
     std::fs::write(dest, slot).unwrap();
 }

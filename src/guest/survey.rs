@@ -39,7 +39,11 @@ impl Survey {
     pub fn load(&mut self) {
         let lanes = bake();
         if lanes.is_empty() && !cfg!(feature = "debug-proxies") {
-            log::write(log::Level::Warn, "A-Life: running without a baked Mojave map. Generate the local ZIP using mojave.py on the A-Life FNV GitHub page for better roads and early placement.");
+            let note = "A-Life: no baked map. Run mojave.py from the A-Life FNV GitHub page for better road traffic.";
+            log::write(log::Level::Warn, note);
+            if settings::get().notice {
+                let _ = nvforever_codemod::ui::show_message(note);
+            }
         }
         for (i, path) in self.paths.iter_mut().enumerate() {
             if let Some(bytes) = storage::get(&key(i)) {

@@ -14,6 +14,7 @@ fn vec3([x, y, z]: Point) -> Vec3 {
 pub(super) struct Walk {
     pub bends: Vec<Vec3>,
     pub mode: &'static str,
+    pub terminal: bool,
     origin: Option<Vec3>,
     checkpoint: Option<Vec3>,
     retried: bool,
@@ -362,6 +363,7 @@ pub(super) fn passage(
     p: Party,
     recorded: Option<&Trail>,
     staged: bool,
+    native: bool,
 ) -> Result<([Vec3; 2], u32, Walk)> {
     let saved = recorded.and_then(|line| window(line, p.reverse, here, anchor, staged));
     let (source, path) = if let Some(points) = saved {
@@ -384,6 +386,13 @@ pub(super) fn passage(
                 let dz = start.z - pair[0].z;
                 pair[0] = start;
                 pair[1].z += dz;
+            }
+            if native {
+                return Ok((
+                    pair,
+                    actor_cell,
+                    native_goal(here, pair[0], p, recorded, 22000.)?,
+                ));
             }
             if points.len()
                 > if cfg!(feature = "debug-proxies") {
@@ -425,6 +434,111 @@ pub(super) fn passage(
     };
     let pair = positions(here, anchor).ok_or("No safe ground for escort")?;
     let actor_cell = spawn_cell(here, cell, pair[0]).ok_or("Waiting for road cell")?;
+    if native {
+        return Ok((
+            pair,
+            actor_cell,
+            native_goal(here, pair[0], p, recorded, 22000.)?,
+        ));
+    }
     let goal = destination(here, pair[0], p, staged).ok_or("No safe onward terrain")?;
     Ok((pair, actor_cell, plan(&[pair[0], goal], "terrain")?))
+}
+
+/// The game chooses the walkable path. A-Life chooses only a forward route
+/// target at the edge of currently available terrain, or the actual hub.
+pub(super) fn native_goal(
+    here: Vec3,
+    at: Vec3,
+    p: Party,
+    line: Option<&Trail>,
+    max_segment: f32,
+) -> Result<Walk> {
+    let (_, to) = p.endpoints();
+    let dir = if p.reverse { -1. } else { 1. };
+    let end = center(to);
+    let [dx, dy] = p.heading();
+    let along = line.map(|l| l.closest(xyz(at)));
+    let remain = if let (Some(l), Some(a)) = (line, along) {
+        if p.reverse {
+            a
+        } else {
+            l.length() - a
+        }
+    } else {
+        ((end[0] - at.x) * dx + (end[1] - at.y) * dy).max(0.)
+    };
+    let cap = remain.min(max_segment);
+    let mut best = None;
+    // Measure only forward sections, never jump to a later branch across
+    // a bend. Query at most 45 candidates; use the furthest loaded target.
+    let n = (cap / 512.).ceil().clamp(1., 45.) as usize;
+    for i in 1..=n {
+        let advance = cap * i as f32 / n as f32;
+        let terminal = remain - advance < 1.;
+        let mut goal = if let (Some(l), Some(a)) = (line, along) {
+            vec3(l.at((a + dir * advance).clamp(0., l.length())))
+        } else if terminal {
+            Vec3 {
+                x: end[0],
+                y: end[1],
+                z: at.z,
+            }
+        } else {
+            Vec3 {
+                x: at.x + dx * advance,
+                y: at.y + dy * advance,
+                z: at.z,
+            }
+        };
+        if (goal.x - here.x).hypot(goal.y - here.y) > fleet::STREAM_OUT - 512. {
+            break;
+        }
+        let Some(z) =
+            spatial_query::sample_terrain_height(goal.x, goal.y).filter(|v| v.is_finite())
+        else {
+            continue;
+        };
+        if line.is_none() {
+            goal.z = z + 6.;
+        } else if (goal.z - z).abs() > 192. {
+            continue;
+        }
+        if !terminal && distance(goal, at) < 180. {
+            continue;
+        }
+        best = Some((goal, terminal));
+    }
+    let (goal, terminal) = best.ok_or("Waiting for next loaded road target")?;
+    Ok(Walk {
+        bends: vec![goal],
+        mode: if line.is_some() {
+            "road+native"
+        } else {
+            "native-heading"
+        },
+        terminal,
+        origin: Some(at),
+        checkpoint: Some(at),
+        ..Walk::default()
+    })
+}
+
+pub(super) fn observed_fraction(p: Party, line: Option<&Trail>, at: Vec3) -> Option<f32> {
+    if let Some(l) = line {
+        let offset = l.closest(xyz(at));
+        if distance(at, vec3(l.at(offset))) > 1800. {
+            return None;
+        }
+        let t = offset / l.length();
+        return Some(if p.reverse { 1. - t } else { t });
+    }
+    let (from, to) = p.endpoints();
+    let a = center(from);
+    let b = center(to);
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let length2 = d[0] * d[0] + d[1] * d[1];
+    let t = ((at.x - a[0]) * d[0] + (at.y - a[1]) * d[1]) / length2;
+    let near = [a[0] + d[0] * t, a[1] + d[1] * t];
+    ((at.x - near[0]).hypot(at.y - near[1]) <= 1800.).then_some(t.clamp(0., 1.))
 }

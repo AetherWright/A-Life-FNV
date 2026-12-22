@@ -36,6 +36,39 @@ ROAD = re.compile(r"asphalt|highway|pavement|(?:dirt|wasteland)?road(?!side)", r
 MAX_RECORD = 64 << 20
 MAX_GRADE = tan(radians(25))
 
+# Stable runtime role slots. Prefer exact editor IDs, with verified vanilla
+# local IDs only where the old mod used those IDs. No guessing from display text.
+FORM_ROLES = (
+    ("merchant", b"NPC_", (), 0x15C4DA),
+    ("escort", b"NPC_", (), 0xED4D1),
+    ("water", b"ALCH", (), 0x151A3),
+    ("stimpak", b"ALCH", (), 0x15169),
+    ("ncr_faction", b"FACT", ("ncrfactionnv",), 0xA46E7),
+    ("ncr_trooper", b"NPC_", ("lvlncrtrooper", "lvlncrtroopergun"), 0x1543E0),
+    ("legion_faction", b"FACT", ("vcaesarslegionfaction",), 0),
+    ("legion_scout", b"NPC_", ("lvllegionraidermelee",), 0),
+    ("ammo_9mm", b"AMMO", ("ammo9mm",), 0),
+    ("ammo_556", b"AMMO", ("ammo556mm",), 0),
+    ("outpost_quest", b"QUST", ("vmojave",), 0),
+)
+FORM_TAGS = {r[1] for r in FORM_ROLES}
+
+
+def catalog_forms(found):
+    result = {}
+    for slot, (role, tag, names, fixed) in enumerate(FORM_ROLES):
+        options = []
+        for name in names:
+            matches = [fid for fid, (t, edid) in found.items() if t == tag and edid == name]
+            if len(matches) == 1:
+                options = matches
+                break
+        if not options and fixed and found.get(fixed, (None, ""))[0] == tag:
+            options = [fixed]
+        if options:
+            result[slot] = {"role": role, "id": options[0]}
+    return result
+
 
 def u32(data):
     return unpack_from("<I", data)[0]
@@ -83,7 +116,7 @@ def records(f, end, worlds, world=None, cell=None, depth=0):
             if size < 24 or stop > end:
                 raise ValueError(f"bad group at {start}")
             # For GRUP the flags and FormID bytes hold the label and group type.
-            if form == 0 and header[8:12] not in (b"WRLD", b"LTEX", b"TXST"):
+            if form == 0 and header[8:12] not in ({b"WRLD", b"LTEX", b"TXST"} | FORM_TAGS):
                 f.seek(stop)
                 continue
             if form == 1 and flags not in worlds:
@@ -101,7 +134,7 @@ def records(f, end, worlds, world=None, cell=None, depth=0):
         stop = start + 24 + size
         if stop > end:
             raise ValueError(f"record crosses group at {start}")
-        if flags & 0x20 or tag not in (
+        if flags & 0x20 or tag not in ({
             b"TES4",
             b"WRLD",
             b"LTEX",
@@ -110,7 +143,7 @@ def records(f, end, worlds, world=None, cell=None, depth=0):
             b"REFR",
             b"NAVM",
             b"LAND",
-        ):
+        } | FORM_TAGS):
             f.seek(stop)
             continue
         if size > MAX_RECORD:
@@ -129,7 +162,7 @@ def records(f, end, worlds, world=None, cell=None, depth=0):
         yield tag, form, flags, world, cell, list(fields(data))
 
 
-def load(path):
+def load(path, found=None):
     worlds, cells, textures, sets, layers, meshes, markers = (
         set(),
         {},
@@ -152,6 +185,9 @@ def load(path):
                 raise ValueError("use the standalone FalloutNV.esm, not an override")
             if tag == b"WRLD" and name.casefold() == "wastelandnv":
                 worlds.add(fid)
+            elif tag in FORM_TAGS:
+                if found is not None and 0 < fid <= 0xFFFFFF:
+                    found[fid] = (tag, name.casefold())
             elif tag == b"TXST":
                 sets[fid] = name + " " + string(s.get(b"TX00", b""))
             elif tag == b"LTEX":
@@ -492,7 +528,9 @@ def center(hub):
 
 
 def bake(path, road_first=False):
-    cells, layers, roads, meshes, marks = load(path)
+    forms = {}
+    cells, layers, roads, meshes, marks = load(path, forms)
+    catalog = catalog_forms(forms)
     net = Network(cells, layers, roads, meshes)
     if not net.points or not marks:
         raise ValueError("missing usable triangles or named WastelandNV markers")
@@ -576,6 +614,7 @@ def bake(path, road_first=False):
     return dict(
         version=2,
         grids=grids,
+        forms=catalog,
         world="WastelandNV",
         stats=stats,
         nodes=marks,
@@ -601,15 +640,17 @@ def payload(graph):
     grids = graph["grids"]
     if len(grids) > 8192:
         raise ValueError("exterior index exceeds 8192 cells")
+    catalog = graph.get("forms", {})
+    trailer = (b"AFID" + bytes([len(catalog)]) + b"".join(pack("<BI", int(slot), row["id"]) for slot, row in sorted(catalog.items()))) if catalog else b""
     return (
         b"ALR2"
         + pack("<I", len(grids))
         + b"".join(pack("<hhI", *row) for row in grids)
-        + binary(graph["lanes"])
+        + binary(graph["lanes"]) + trailer
     )
 
 
-CAPACITY = 184344 + 8 + 8192 * 8
+CAPACITY = 184344 + 8 + 8192 * 8 + 128
 SLOT = b"ALIFE-ROADS-V2!!" + bytes([254]) * (4 + CAPACITY)
 
 
@@ -623,18 +664,19 @@ def personalize(template, dest, lanes):
         for i in ids
         for file in ("codemod.toml", "mod.wasm")
     ]
+    names.append("NVForever/CodeMods/alife-fnv/config.toml")
     if not lanes or len(lanes) > CAPACITY or not lanes.startswith(b"ALR2"):
         raise ValueError("invalid route data")
     with zipfile.ZipFile(template) as src:
         if sorted(src.namelist()) != sorted(names) or any(
             item.file_size > 8 << 20 for item in src.infolist()
         ):
-            raise ValueError("expected the six files of the A-Life FNV release ZIP")
+            raise ValueError("expected the seven files of the A-Life FNV release ZIP")
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.9.0":
-            raise ValueError("use the original 0.9.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.10.0":
+            raise ValueError("use the original 0.10.0 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -667,7 +709,7 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.9.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.10.0 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
@@ -695,10 +737,17 @@ def main():
                 parser.error("invalid lane point count")
             count += bool(n)
             cursor += 2 + n * 12
-        if cursor != len(data) or not count:
+        trailer = data[cursor:]
+        if trailer:
+            if len(trailer) < 5 or trailer[:4] != b"AFID" or len(trailer) != 5+trailer[4]*5:
+                parser.error("invalid form catalog")
+            forms = list(iter_unpack("<BI", trailer[5:]))
+            if len(forms) > len(FORM_ROLES) or len({slot for slot,_ in forms}) != len(forms) or any(slot >= len(FORM_ROLES) or not 0 < fid <= 0xFFFFFF for slot,fid in forms):
+                parser.error("invalid form catalog entry")
+        if cursor > len(data) or not count:
             parser.error("invalid or empty lane data")
         args.out.mkdir(exist_ok=True, parents=True)
-        output = args.out / "ALife-FNV-0.9.0-local.zip"
+        output = args.out / "ALife-FNV-0.10.0-local.zip"
         personalize(args.template, output, data)
         print(f"Reused {count} baked lanes and {cells} indexed cells from {args.reuse_roads}")
         print(output)
@@ -713,6 +762,7 @@ def main():
     dest = args.out / "roads.bin"
     dest.write_bytes(payload(graph))
     print(graph["stats"], "Missing lanes", graph["missing"], flush=True)
+    print("Verified local form IDs", {row["role"]: f"{row['id']:08X}" for row in graph["forms"].values()})
     for i, attempts in graph["attempts"].items():
         if len(attempts) > 1:
             a, b = LANES[i]
@@ -729,7 +779,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.9.0-local.zip"
+            output = args.out / "ALife-FNV-0.10.0-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return

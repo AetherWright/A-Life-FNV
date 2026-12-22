@@ -1,5 +1,6 @@
 //! NVForever 0.3 gameplay guest. All sim handles belong to this session only.
 mod roadside;
+mod settings;
 mod shops;
 mod survey;
 mod traffic;
@@ -52,6 +53,7 @@ struct Session {
     blocked: bool,
     elapsed: f32,
     traffic: traffic::Traffic,
+    markers: traffic::DebugMarkers,
     active: usize,
     road: roadside::Roadside,
     shops: shops::Shops,
@@ -78,6 +80,7 @@ thread_local! {
 
 impl CodeModV03 for Mojave {
     fn init() -> Result<(), String> {
+        settings::reload();
         use events::Kind::*;
         for kind in [
             GameLoaded,
@@ -224,6 +227,11 @@ impl CodeModV03 for Mojave {
             script::register("ALife_End", &[], script::ParamType::Text).map_err(|e| e.message)?,
         );
         Ok(())
+    }
+
+    fn on_config_changed(_key: &str) {
+        settings::reload();
+        SESSION.with_borrow_mut(|s| s.elapsed = 0.5);
     }
 
     fn on_event(event: Event) {
@@ -425,7 +433,7 @@ impl CodeModV03 for Mojave {
                 };
                 let (from,to) = p.endpoints();
                 let i = index.unwrap();
-                let supply = if w.locked(i) {" | locked by vMojave"} else if (6..8).contains(&i) && w.short[i-6] { " | short of supplies" } else { "" };
+                let supply = if let Some(at) = w.replacement_due(i) { return Ok(Value::Text(format!("{} | replacement due in {} game minutes", Formation::of(i).label(), at.saturating_sub(w.cursor)*10))); } else if w.locked(i) {" | locked by vMojave"} else if (6..8).contains(&i) && w.short[i-6] { " | short of supplies" } else { "" };
                 Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{} | road {} | size {} | capacity {}",
                     Formation::of(i).label(), p.role, TOWNS[from].0, TOWNS[to].0, p.progress, ROADS[p.road].2,
                     p.cargo,w.risk[p.road],w.stock[to],CAP,p.road,party_size(i),cargo_capacity(i))))
@@ -437,7 +445,10 @@ impl CodeModV03 for Mojave {
 
 fn outpost_stage() -> Option<u16> {
     use nvforever_codemod::{forms, quests};
-    let q = forms::by_editor_id("vMojave")?;
+    let q = crate::routes::baked_form(survey::bake(), 10)
+        .and_then(|id| forms::resolve("FalloutNV.esm", id).ok())
+        .filter(|&id| forms::form_type(id).is_ok_and(|s| s == "QUST"))
+        .or_else(|| forms::by_editor_id("vMojave"))?;
     quests::stage(q).ok()
 }
 
@@ -462,7 +473,15 @@ impl Session {
             w.stats.delivered,
             w.stats.stolen,
             w.stats.repelled
-        )
+        ) + &format!(
+            " | live {}/{}",
+            self.road.live_count(),
+            settings::get().limit
+        ) + &if settings::get().debug {
+            format!(" | debug markers {}", self.markers.count)
+        } else {
+            String::new()
+        }
     }
 
     fn reset(&mut self, fresh: bool) {
@@ -522,7 +541,7 @@ impl Session {
             let stage = w.gates.then(outpost_stage).flatten();
             w.apply_outpost_stage(w.gates, stage);
         }
-        if w.advance_with_stop(now, self.road.id()) != 0 {
+        if w.advance_with_held(now, self.road.held_mask()) != 0 {
             return;
         }
         let dispatched = self.shops.dispatch(w);
@@ -536,20 +555,17 @@ impl Session {
         let scale = game_time::time_scale();
         let local = fleet::snapshots();
         let agents = self.traffic.visible(&local);
-        for a in agents.iter().filter(|a| w.locked(a.id)) {
+        for a in agents.iter().filter(|a| w.locked(a.id) || w.inactive(a.id)) {
             if let Err(e) = a.retire() {
                 log::write(log::Level::Warn, &e);
             }
         }
-        let before = self
-            .road
-            .id()
-            .map(|i| (i, w.can_stop(i), w.parties[i].cargo));
+        let before = w.clone();
         self.survey.sample(false);
         self.road.tick(w, &agents, &self.survey, fraction);
         let mut rows = Vec::with_capacity(w.parties.len());
         for (id, p) in w.parties.iter().enumerate() {
-            if self.road.held(id) || w.locked(id) {
+            if self.road.held(id) || w.locked(id) || w.inactive(id) {
                 continue;
             }
             let (from, to) = p.endpoints();
@@ -592,13 +608,10 @@ impl Session {
                 label: format!("{:?} {from}->{to} cargo={}", p.role, p.cargo),
             });
         }
+        self.markers.sync(&rows);
         self.active = self.traffic.sync(&local, rows);
         // Checkpoint stock and the once-per-leg marker when they change.
-        let after = self
-            .road
-            .id()
-            .map(|i| (i, w.can_stop(i), w.parties[i].cargo));
-        if first || changed || dispatched || before != after {
+        if first || changed || dispatched || before != *w {
             self.save();
         }
         if first {

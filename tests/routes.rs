@@ -135,3 +135,24 @@ fn only_baked_jacobstown_accepts_the_measured_detour() {
     assert!(detour(325061.9).is_some());
     assert!(detour(359010.3).is_none());
 }
+
+#[test]
+fn optional_catalog_preserves_old_lanes_and_rejects_bad_ids() {
+    use alife_fnv::routes::baked_form;
+    let mut bytes = b"ALR2".to_vec();
+    bytes.extend(0u32.to_le_bytes());
+    bytes.extend(b"ALR1");
+    bytes.extend([0u8; 20]);
+    assert_eq!(baked_form(&bytes, 0), None);
+    bytes.extend(b"AFID");
+    bytes.push(2);
+    bytes.push(0);
+    bytes.extend(0x15c4dau32.to_le_bytes());
+    bytes.push(5);
+    bytes.extend(0x1543e0u32.to_le_bytes());
+    assert_eq!(baked_form(&bytes, 0), Some(0x15c4da));
+    assert_eq!(baked_form(&bytes, 5), Some(0x1543e0));
+    assert_eq!(baked_form(&bytes, 4), None);
+    bytes.pop();
+    assert_eq!(baked_form(&bytes, 0), None);
+}
