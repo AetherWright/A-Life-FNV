@@ -158,6 +158,99 @@ class Graph(unittest.TestCase):
             net = m.Network({1: (0, 0)}, {}, set(), {0: (1, vertices, triangles, b"")})
             self.assertEqual(len(next(net.paths(0, [2]))[1]), expected)
 
+    def test_wide_triangles_use_shared_edge(self):
+        vertices = b"".join(
+            pack("<fff", x, y, 0)
+            for x, y in [(-3000, 0), (0, -100), (0, 100), (3000, 0)]
+        )
+        triangles = pack("<3H3hHH", 0, 1, 2, -1, 1, -1, 0, 0) + pack(
+            "<3H3hHH", 2, 1, 3, 0, -1, -1, 0, 0
+        )
+        net = m.Network({1: (0, 0)}, {}, set(), {0: (1, vertices, triangles, b"")})
+        points, attempts = m.route(net, 0, 1, 2400)
+        self.assertIn("2000.0 > 1250", attempts[0]["error"])
+        self.assertEqual(attempts[-1]["mode"], "preferred-portals")
+        self.assertIn((0.0, 0.0, 0.0), points)
+        self.assertLessEqual(max(map(m.dist, points, points[1:])), 480)
+        back, _ = m.route(net, 1, 0, 2400)
+        self.assertEqual(m.binary({8: back}), m.binary({8: list(reversed(points))}))
+
+    def test_unverified_gap_stays_closed(self):
+        net = m.Network({1: (0, 0)}, {}, set(), {})
+        net.points = {0: (0, 0, 0), 1: (1600, 0, 0)}
+        net.links = {0: [(1, 1600)], 1: [(0, 1600)]}
+        net.cost = dict.fromkeys(net.points, 1.0)
+        net.portal = lambda *_: None
+        points, attempts = m.route(net, 0, 1, 4000)
+        self.assertFalse(points)
+        self.assertIn("unverified seam", attempts[1]["error"])
+        self.assertEqual(attempts[-1]["error"], "disconnected")
+
+    def test_distance_retry_respects_detour_limit(self):
+        net = m.Network({1: (0, 0)}, {}, set(), {})
+        net.points = {0: (0, 0, 0), 1: (400, 450, 0), 2: (800, 0, 0)}
+        net.links = {
+            0: [(1, 350), (2, 800)],
+            1: [(0, 350), (2, 350)],
+            2: [(0, 800), (1, 350)],
+        }
+        net.cost = dict.fromkeys(net.points, 1.0)
+        net.portal = lambda *_: None
+        points, attempts = m.route(net, 0, 2, 1000)
+        self.assertTrue(points)
+        self.assertIn("detour", attempts[0]["error"])
+        self.assertEqual(attempts[-1]["mode"], "road-first")
+        self.assertFalse(m.route(net, 0, 2, 700)[0])
+
+    def test_sample_limit_report(self):
+        with self.assertRaisesRegex(ValueError, "point count 1537"):
+            m.lane_points([(i * 250, 0, 0) for i in range(1537)])
+
+    def test_gentle_cut_then_return_to_pavement(self):
+        net = m.Network({1: (0, 0)}, {}, set(), {})
+        net.points = {
+            0: (0, 0, 0),
+            1: (400, 0, 0),
+            2: (800, 0, 0),
+            3: (400, 200, 0),
+            4: (1200, 0, 0),
+        }
+        net.links = {
+            0: [(1, 400), (3, 447)],
+            1: [(0, 400), (2, 400)],
+            2: [(1, 400), (3, 447), (4, 400)],
+            3: [(0, 447), (2, 447)],
+            4: [(2, 400)],
+        }
+        net.cost = dict.fromkeys(net.points, 1.0)
+        net.pavement = {0, 2, 3, 4}
+
+        def run():
+            return next(net.chains(0, [4], mode="road-first"), None)
+
+        self.assertEqual(run()[1], [0, 3, 2, 4])
+        net.points[3] = (400, 1100, 0)
+        net.points[1] = (400, 0, 45)
+        self.assertEqual(run()[1], [0, 1, 2, 4])
+        self.assertGreater(net.road_share(run()[1]), 60)
+        net.points[1] = (400, 0, 300)
+        self.assertEqual(run()[1], [0, 3, 2, 4])
+        net.points[1] = (400, 0, 0)
+        net.steep.add(1)
+        self.assertEqual(run()[1], [0, 3, 2, 4])
+
+    def test_side_slope_on_actual_triangles(self):
+        # Both centers are level but the ground slopes sharply across the path.
+        verts = b"".join(
+            pack("<fff", x, y, y) for x, y in [(-300, 0), (0, -100), (0, 100), (300, 0)]
+        )
+        tri = pack("<3H3hHH", 0, 1, 2, -1, 1, -1, 0, 0) + pack(
+            "<3H3hHH", 2, 1, 3, 0, -1, -1, 0, 0
+        )
+        net = m.Network({1: (0, 0)}, {}, set(), {0: (1, verts, tri, b"")})
+        self.assertTrue(m.route(net, 0, 1, 400)[0])
+        self.assertFalse(m.route(net, 0, 1, 400, road_first=True)[0])
+
     def test_template(self):
         with tempfile.TemporaryDirectory() as temp:
             src = Path(temp) / "original.zip"

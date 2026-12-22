@@ -18,6 +18,18 @@ This only reads your master. It writes a local graph, a compact road file and **
 - Check the generator's `stats` and `Missing lanes` lines. A partial bake is allowed. `generated/mojave.json` lists marker coordinates, anchors, nearby edges, the eight hub matches and results for the ten travel lanes. The runtime consumes the ten lanes. Newly discovered markers are candidates for future settlements and jobs.
 - This first version supports the base master alone. It cannot see DLC or mod overrides, quest-enabled obstacles or dynamic roadblocks. Recheck bridges, fences and gates in game. Keep a separate test save.
 
+### Let caravans cut across gentle terrain
+
+Use the updated script with the same clean 0.7.0 ZIP. The default keeps passing lanes and retries rejected ones. For example, road 8 is Jacobstown–Goodsprings. Each retry prints the measured reason for rejection and the route it tried. `attempts` in the JSON keeps those details.
+
+To try the new road preference on **all ten** lanes while keeping the first build, run this separately.
+
+```sh
+python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.7.0.zip --road-first --out road-test
+```
+
+This gives road paint the strongest preference. A caravan can cross gentle dry ground to rejoin a road further along. The generator rejects off-road faces or transitions steeper than 25 degrees in this mode. That can exclude a lane the original mode accepted. Compare the two runs before installing. The estimated paint percentage measures how much of the navmesh path is on triangles whose centers sampled road textures. It cannot measure pavement built from placed objects, player traffic or actual encounter frequency.
+
 ## Install and check the split
 
 Replace the earlier build and keep a separate test save. For MO2, install the ZIP with its three folders under `NVForever/CodeMods/`. For manual installation, copy those three folders into the **lowercase** `codemods/` directory in your NVForever home. Each folder should contain one manifest and one Wasm file. Use one installation method.

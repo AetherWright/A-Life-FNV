@@ -6,7 +6,7 @@ import argparse
 from collections import defaultdict
 from heapq import heappop, heappush
 import json
-from math import ceil, dist, isfinite, floor
+from math import ceil, dist, isfinite, floor, hypot, radians, tan
 from pathlib import Path
 import re
 from struct import iter_unpack, pack, unpack_from
@@ -34,6 +34,7 @@ LANES = [(0, 1), (1, 2), (2, 3), (1, 3), (3, 4), (4, 5), (5, 6), (5, 7), (7, 0),
 ICONS = "unknown city settlement encampment landmark cave factory monument military office town_ruins urban_ruins sewer metro vault".split()
 ROAD = re.compile(r"asphalt|highway|pavement|(?:dirt|wasteland)?road(?!side)", re.I)
 MAX_RECORD = 64 << 20
+MAX_GRADE = tan(radians(25))
 
 
 def u32(data):
@@ -239,6 +240,8 @@ def painted(grid, xy, p):
 
 class Network:
     def __init__(self, cells, layers, roads, meshes):
+        self.meshes = meshes
+        self.pavement, self.steep = set(), set()
         self.points, self.cost, self.links = {}, {}, {}
         self.bins = defaultdict(list)
         self.preferred = self.painted = 0
@@ -266,6 +269,18 @@ class Network:
                 self.points[key] = p
                 self.bins[floor(p[0] / 2048), floor(p[1] / 2048)].append(key)
                 asphalt = painted(grid, cells[cell], p)
+                if asphalt:
+                    self.pavement.add(key)
+                else:
+                    # Horizontal components of the normal divided by its Z
+                    # component measure the grade of the face, including side slope.
+                    dx, dy, dz = (b - a for a, b in zip(va, vb))
+                    ex, ey, ez = (c - a for a, c in zip(va, vc))
+                    if (
+                        hypot(dy * ez - dz * ey, dz * ex - dx * ez)
+                        > abs(area) * MAX_GRADE
+                    ):
+                        self.steep.add(key)
                 self.painted += asphalt
                 self.preferred += bool(flags & 64)
                 self.cost[key] = 0.45 if flags & 64 else 0.6 if asphalt else 1.0
@@ -316,6 +331,10 @@ class Network:
         return key if key is not None and gap(key) <= 2048 else None
 
     def paths(self, start, targets, budget=float("inf")):
+        for k, chain in self.chains(start, targets, budget):
+            yield k, [self.points[i] for i in chain]
+
+    def chains(self, start, targets, budget=float("inf"), *, mode="preferred"):
         pending = set(targets)
         seen, prev, queue = {start: 0.0}, {}, [(0.0, start)]
         while queue and pending:
@@ -326,18 +345,74 @@ class Network:
                 path = [k]
                 while path[-1] != start:
                     path.append(prev[path[-1]])
-                yield k, [self.points[i] for i in reversed(path)]
+                yield k, path[::-1]
                 pending.remove(k)
             for v, w in self.links[k]:
+                if mode != "preferred":
+                    a, b = self.points[k], self.points[v]
+                    w = dist(a, b)
+                    if k not in self.pavement or v not in self.pavement:
+                        if k in self.steep or v in self.steep:
+                            continue
+                        if abs(b[2] - a[2]) > MAX_GRADE * hypot(
+                            b[0] - a[0], b[1] - a[1]
+                        ):
+                            continue
+                    if w > 1250 and self.portal(k, v) is None:
+                        continue
+                    if mode == "road-first":
+                        w *= (self.travel_cost(k) + self.travel_cost(v)) * 0.5
                 nd = d + w
                 if nd <= budget and nd < seen.get(v, float("inf")):
                     seen[v], prev[v] = nd, k
                     heappush(queue, (nd, v))
 
+    def travel_cost(self, key):
+        if key in self.pavement:
+            return 0.50
+        return 0.85 if self.cost[key] < 1 else 1.0
+
+    def road_share(self, chain):
+        total = paint = 0.0
+        for u, v in zip(chain, chain[1:]):
+            length = dist(self.points[u], self.points[v])
+            total += length
+            paint += length * ((u in self.pavement) + (v in self.pavement)) / 2
+        return round(100 * paint / total, 1) if total else 0.0
+
+    def portal(self, k, v):
+        # Recover an actual shared side, never infer one from proximity.
+        def corners(key):
+            _, vertices, triangles, _ = self.meshes[key >> 16]
+            ids = unpack_from("<3H", triangles, 16 * (key & 65535))
+            return {unpack_from("<fff", vertices, 12 * i) for i in ids}
+
+        common = corners(k) & corners(v)
+        if len(common) != 2:
+            return None
+        a, b = common
+        return tuple((x + y) * 0.5 for x, y in zip(a, b))
+
+    def corridor(self, chain):
+        # Within a triangle the segment between two side midpoints lies
+        # inside that triangle. Keep original centers at mismatched seams.
+        points = [self.points[chain[0]]]
+        for k, v in zip(chain, chain[1:]):
+            mid = self.portal(k, v)
+            if mid is None:
+                a, b = self.points[k], self.points[v]
+                if dist(a, b) > 1250:
+                    raise ValueError(f"unverified seam {dist(a,b):.1f} > 1250 at {a}")
+                points.extend((a, b))
+            else:
+                points.append(mid)
+        points.append(self.points[chain[-1]])
+        return points
+
 
 def lane_points(path):
-    # Thin the centerline for the bounded walking window. Final in-game
-    # navmesh queries still check each leg against loaded geometry.
+    if len(path) < 2:
+        raise ValueError("both endpoints on one triangle")
     out = [path[0]]
     for p in path[1:-1]:
         if dist(p, out[-1]) >= 210:
@@ -348,20 +423,75 @@ def lane_points(path):
     samples = [out[0]]
     for a, b in zip(out, out[1:]):
         length = dist(a, b)
-        if length < 1 or length > 1250:
-            return []
+        if length < 1:
+            raise ValueError(f"collapsed segment {length:.2f} < 1")
+        if length > 1250:
+            raise ValueError(
+                f"sample gap {length:.1f} > 1250 near {tuple(round(x) for x in a)}"
+            )
         n = ceil(length / 480)
         samples.extend(
             tuple(x + (y - x) * i / n for x, y in zip(a, b)) for i in range(1, n + 1)
         )
-    return samples if len(samples) <= 1536 else []
+    if len(samples) > 1536:
+        raise ValueError(f"point count {len(samples)} > 1536")
+    return samples
+
+
+def route(net, start, end, limit, road_first=False):
+    attempts = []
+    modes = ["road-first"] if road_first else ["preferred", "road-first"]
+    for mode in modes + ["distance"]:
+        result = next(net.chains(start, [end], mode=mode), None)
+        if result is None:
+            attempts.append(dict(mode=mode, error="disconnected"))
+            # Distance mode uses the same graph as road-first.
+            break
+        chain = result[1]
+        centers = [net.points[i] for i in chain]
+        # Only use the alternate sampler for a rejected route. Keep all
+        # previously successful lanes byte-for-byte identical.
+        for corridor in (False, True):
+            detail = dict(
+                mode=mode + ("-portals" if corridor else ""),
+                triangles=len(chain),
+                paint_pct=net.road_share(chain),
+            )
+            attempts.append(detail)
+            try:
+                line = net.corridor(chain) if corridor else centers
+                if corridor:
+                    # Check each transition BEFORE thinning so a discarded
+                    # sample cannot disguise a long, unsupported jump.
+                    line = densify(line)
+                points = lane_points(line)
+                length = sum(map(dist, points, points[1:]))
+                detail.update(points=len(points), length=round(length, 1))
+                if length > limit:
+                    raise ValueError(f"detour {length:.1f} > {limit:.1f}")
+                return points, attempts
+            except ValueError as exc:
+                detail["error"] = str(exc)
+    return [], attempts
+
+
+def densify(path):
+    # Only called after corridor() validates the original transitions.
+    out = [path[0]]
+    for a, b in zip(path, path[1:]):
+        n = max(1, ceil(dist(a, b) / 480))
+        out.extend(
+            tuple(x + (y - x) * i / n for x, y in zip(a, b)) for i in range(1, n)
+        )
+        out.append(b)
+    return out
 
 
 def center(hub):
     return tuple((c + 0.5) * 4096 for c in hub[1:])
 
 
-def bake(path):
+def bake(path, road_first=False):
     cells, layers, roads, meshes, marks = load(path)
     net = Network(cells, layers, roads, meshes)
     if not net.points or not marks:
@@ -410,23 +540,18 @@ def bake(path):
         ]
         _, fid, key = min(options) if options else (0, None, net.snap(xy))
         hubs.append(dict(name=hub[0], marker=fid, triangle=key))
-    lanes, missing = {}, {}
+    lanes, missing, attempts = {}, {}, {}
     for i, (a, b) in enumerate(LANES):
         start, end = hubs[a]["triangle"], hubs[b]["triangle"]
         if None in (start, end):
             missing[i] = "no nearby endpoint"
             continue
-        line = next(net.paths(start, [end]), None)
-        if line is None:
-            missing[i] = "disconnected"
-            continue
-        points = lane_points(line[1])
-        if not points or sum(map(dist, points, points[1:])) > 2.5 * dist(
-            center(HUBS[a]), center(HUBS[b])
-        ):
-            missing[i] = "outside runtime limits"
-            continue
-        lanes[i] = points
+        limit = 2.5 * dist(center(HUBS[a]), center(HUBS[b]))
+        points, attempts[i] = route(net, start, end, limit, road_first)
+        if points:
+            lanes[i] = points
+        else:
+            missing[i] = attempts[i][0]["error"]
     stats = dict(
         cells=len(cells),
         meshes=len(meshes),
@@ -448,6 +573,7 @@ def bake(path):
         hubs=hubs,
         lanes=lanes,
         missing=missing,
+        attempts=attempts,
     )
 
 
@@ -508,6 +634,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("esm", type=Path)
     parser.add_argument("--out", type=Path, default=Path("generated"))
+    parser.add_argument(
+        "--road-first",
+        action="store_true",
+        help="favor road paint with gentle cross-country links for all lanes",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--template",
@@ -518,7 +649,7 @@ def main():
         "--package", action="store_true", help="compile local routes into a private ZIP"
     )
     args = parser.parse_args()
-    graph = bake(args.esm)
+    graph = bake(args.esm, args.road_first)
     args.out.mkdir(exist_ok=True, parents=True)
     (args.out / "mojave.json").write_text(
         json.dumps(graph, ensure_ascii=False), encoding="utf-8"
@@ -526,6 +657,16 @@ def main():
     dest = args.out / "roads.bin"
     dest.write_bytes(binary(graph["lanes"]))
     print(graph["stats"], "Missing lanes", graph["missing"], flush=True)
+    for i, attempts in graph["attempts"].items():
+        if len(attempts) > 1:
+            a, b = LANES[i]
+            print(f"Road {i} {HUBS[a][0]} - {HUBS[b][0]}", flush=True)
+            for row in attempts:
+                print(" ", row, flush=True)
+    print(
+        "Approx. road paint % by lane",
+        {i: graph["attempts"][i][-1]["paint_pct"] for i in graph["lanes"]},
+    )
     if args.package or args.template:
         if not graph["lanes"]:
             raise SystemExit(
