@@ -1,4 +1,4 @@
-# A-Life FNV · 0.10.0
+# A-Life FNV · 0.11.0
 
 Three Rust code mods for **NVForever v0.10.1**. Six caravans, three patrols and three raiding parties travel between eight Mojave locations. Up to three caravans or patrols by default can become groups of two to four NPCs walking along their current routes; the cap is configurable.
 
@@ -12,6 +12,7 @@ Open NVForever's **Settings > Code Mods > A-Life FNV** for these options:
 
 | Setting key | Default | Effect |
 | --- | --- | --- |
+| `custom_trade` | On | Open the custom Road Exchange instead of the original dialogue/vanilla barter. |
 | `debug_markers` | Off | Show diagnostic WorldSim wagons/capsules; the simulation itself does not need them. |
 | `live_party_limit` | 3 (1–4) | Limit concurrent embodied formations; reducing the cap lets existing groups finish naturally. |
 | `native_pathing` | On | Long-distance native move orders, extended as terrain loads. Close test commands retain diagnostic pathing. |
@@ -41,25 +42,25 @@ A destroyed party does not travel, deliver or participate in abstract raids unti
 | NCR patrols 6–7 | 3 | — |
 | Legion patrol 8 | 4 | — |
 
-Sizes derive deterministically from party identity; subsequent legs keep the same roster size. A generated formation uses unique private clones of the resolved faction templates, so guard matching and follow/combat orders work independently. Larger escorts use separate follow distances. A patrol receives one water and one stimpak per member as personal kit on its first observed actor binding. Neither personal supplies nor extra escorts add trade cargo. The trader still owns the water shipment and a small medical assortment. Full barter inventory, faction-based dynamic routes, live raiders, and persistent individual casualties remain future work.
+Sizes derive deterministically from party identity; subsequent legs keep the same roster size. A generated formation uses unique private clones of the resolved faction templates, so guard matching and follow/combat orders work independently. Larger escorts use separate follow distances. A patrol receives one water and one stimpak per member as personal kit on its first observed actor binding. Neither personal supplies nor extra escorts add trade cargo. The trader still owns the water shipment and a small medical assortment. Condition-aware weapons and armor trading, faction-based dynamic routes, live raiders, and persistent individual casualties remain future work.
 
 ## Generate routes from FalloutNV.esm
 
 If you already baked with 0.8.0, reuse the result from the same game master:
 
 ```sh
-python3 mojave.py --reuse-roads road-test/roads.bin --template ALife-FNV-0.10.0.zip --out traffic-test
+python3 mojave.py --reuse-roads road-test/roads.bin --template ALife-FNV-0.11.0.zip --out traffic-test
 ```
 
-Install the generated local ZIP in `traffic-test`. Re-baking is recommended for 0.10.0 because it adds the new form catalog. A mod without any baked lanes logs a warning and optionally shows a message at save load.
+Install the generated local ZIP in `traffic-test`. If your map was baked with 0.10.0, the verified form catalog and geometry are compatible; no new ESM parse is needed. Older bakes remain usable but lack the catalog. A mod without any baked lanes logs a warning and optionally shows a message at save load.
 
-The standard ZIP runs with automatic navigation and saved walks. To customize it, put a clean `ALife-FNV-0.10.0.zip` and [mojave.py](tools/mojave.py) in the same directory. With Python 3.11 or newer, run this there, replacing the path with your own game master.
+The standard ZIP runs with automatic navigation and saved walks. To customize it, put a clean `ALife-FNV-0.11.0.zip` and [mojave.py](tools/mojave.py) in the same directory. With Python 3.11 or newer, run this there, replacing the path with your own game master.
 
 ```sh
-python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.10.0.zip
+python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.11.0.zip
 ```
 
-This only reads your master. It writes a local graph, a compact road file and **`generated/ALife-FNV-0.10.0-local.zip`**. Install that ZIP instead of the template. No Rust, fnvtool or Python packages are needed for this method. Keep the output local. New runs reuse those output names. A zero-lane run produces no new ZIP. Check the printed filename before installing.
+This only reads your master. It writes a local graph, a compact road file and **`generated/ALife-FNV-0.11.0-local.zip`**. Install that ZIP instead of the template. No Rust, fnvtool or Python packages are needed for this method. Keep the output local. New runs reuse those output names. A zero-lane run produces no new ZIP. Check the printed filename before installing.
 
 - `ALife_Road 1` should say **baked** if the Primm–Outpost route was found. A **recorded** walk wins over baked data on that save. Missing lanes use **automatic** navigation. Testing a staged pass too far from a baked route also uses automatic navigation.
 - Check the generator's `stats` and `Missing lanes` lines. A partial bake is allowed. `generated/mojave.json` lists marker coordinates, anchors, nearby edges, the eight hub matches and results for the ten travel lanes. The runtime consumes the ten lanes. Newly discovered markers are candidates for future settlements and jobs.
@@ -72,7 +73,7 @@ Use the updated script with the clean 0.10.0 ZIP. The default keeps passing lane
 To try the new road preference on **all ten** lanes while keeping the first build, run this separately.
 
 ```sh
-python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.10.0.zip --road-first --out road-test
+python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.11.0.zip --road-first --out road-test
 ```
 
 This gives road paint the strongest preference. A caravan can cross gentle dry ground to rejoin a road further along. The generator rejects off-road faces or transitions steeper than 25 degrees in this mode. That can exclude a lane the original mode accepted. Compare the two runs before installing. The estimated paint percentage measures how much of the navmesh path is on triangles whose centers sampled road textures. It cannot measure pavement built from placed objects, player traffic or actual encounter frequency.
@@ -85,7 +86,7 @@ Enable all three in NVForever and review the permissions. New mods start disable
 
 | Folder | Responsibilities | Permissions to check |
 | --- | --- | --- |
-| `alife-fnv` | Caravans, simulation, saves, roads, commands, live NPCs and deliveries | `interop.call`, `config`, `ui` (review all manifest permissions) |
+| `alife-fnv` | Caravans, simulation, saves, roads, commands, live NPCs and deliveries | `interop.call`, `config`, `ui`, `ui.menus` (review all manifest permissions) |
 | `alife-patrols` | Owns the three military projections | `events`, `world.sim`, `interop.export` |
 | `alife-raiders` | Owns the three off-screen raider projections | `events`, `world.sim`, `interop.export` |
 
@@ -134,9 +135,25 @@ For the full Outpost–Primm run, start on the road near either town. Enter **`A
 | 3 | Primm – Nipton | 8 | Jacobstown – Goodsprings |
 | 4 | Nipton – Novac | 9 | Goodsprings – McCarran Gate |
 
-## Test a roadside stop
+## Road Exchange — test the custom bilateral trade screen
 
-1. Keep a disposable save from before the meeting. Use `ALife_Status` to verify **0.10.0**.
+This interface is inspired by the feel of wasteland bargaining: the player's pack and the trader's inventory sit side by side, with a separate proposed exchange below. It uses NVForever's retained modal UI, not the vanilla barter screen or a reproduction of another game's artwork.
+
+1. Enable the new `ui.menus` permission and keep `custom_trade` enabled in Code Mods settings. Meet a living caravan merchant, naturally or using `ALife_Meet 0` on an unused leg outdoors. Let the actors bind. Activate Trade (or use `ALife_Trade` within reach).
+2. Select one of your stacks and use **Offer +1 / +5**. Select a trader stack and use **Request +1 / +5**. Both sides show their unit prices, remaining unreserved quantities and actual caps. Select a line in the bottom offer lists to return one unit. Clear offer cancels the proposal.
+3. The balance says how many caps you or the merchant must pay. Nothing moves on selection. **Complete exchange** verifies current inventory, pricing and both cap balances, debits and credits real stacks and updates cargo. Inspect the inventory and `ALife_Track 0` before and after. The caps go to or from that merchant, not an invented purse.
+4. Escape / the close button discards an unconfirmed proposal. Try opening the next merchant and verify no previous selections carry over. Immediate death/combat, dismissal, disabling the setting or reloading closes the panel. If a live ref is not found or the UI cannot open, the direct purchase dialogue remains available.
+5. On a disposable save, sell some ammunition or scrap and buy water. The ledger displays actual on-person inventory at snapshot time; the current offer is revalidated on commit. In the event of a failed mutation, the transaction attempts verified compensation. If compensation itself fails, the menu closes and asks you to reload the test save.
+
+Only stackable Aid, Ammo and Misc records with a positive price are listed (up to 96 matching stacks per side, scanning up to 512 inventory entries). Quest items, non-playable records, equipped forms, weapons and armor are deliberately excluded; the pinned API provides stack counts but not individual instance/condition transfers. Initial pricing keeps 10 caps for water and 35 for stimpaks; other ask prices are 125% of base value, rounded down, and the player receives 60% of that ask (at least one cap). No reputation/Barter skill modifiers or dynamic supply-and-demand yet. Purchases reduce strategic water; selling goods to the caravan does not mint strategic cargo. Other acquired goods and caps remain on that physical NPC while it is live, but are not persisted through abstract dematerialization/reload. No cross-list drag/drop because the host supports drags only within a single grid.
+
+Use `ALife_Talk` for the original road-information and single-unit purchase dialogue. Toggle `custom_trade` off to restore the old activation and native barter behavior. The custom screen layout/input still needs live-engine verification; test at your normal resolution.
+
+## Test a roadside stop (legacy/direct dialogue)
+
+Set `custom_trade` off for the original activation behavior, or use `ALife_Talk` to open the dialogue rather than the Road Exchange.
+
+1. Keep a disposable save from before the meeting. Use `ALife_Status` to verify **0.11.0**.
 2. Stand outdoors in the Mojave on fairly level open ground. If a party is already present, check its number. Use `ALife_End` and let the game run for a second to clear it. Run `ALife_Meet 0` and close the console to bring in a stationary trader and escort. Each group gets one encounter per road leg. Choose another unused caravan with water if necessary.
 3. Activate the trader. **Trade opens dialogue** with purified water for 10 caps and stimpaks for 35. Buy water and compare your inventory, caps and `ALife_Track 0`. With a six-unit shipment, buying one leaves five for the destination. The direct sale should work even when status reports two aliases. An empty shipment can still sell medical supplies.
 4. Check `ALife_Status`. **carried** means the trader holds the shipment. **manifest** means the live reference is still unknown. **partial** means at least one stack could not be confirmed. Direct purchases work in all three modes. Try the native barter option separately. The engine may filter the goods. Items you sell to temporary NPCs can disappear when the encounter ends.
@@ -183,7 +200,7 @@ NCR patrols draw one supply unit at departure. An empty town leaves its departin
 | `ALife_Pass 6` | Stage a passing caravan or patrol, IDs 0–8. |
 | `ALife_Talk` | Request the trader dialogue. |
 | `ALife_Buy 0` | Buy one water directly. Use `ALife_Buy 1` for one stimpak. |
-| `ALife_Trade` | Request the engine's native barter screen. |
+| `ALife_Trade` | Open the Road Exchange with the nearest living merchant; if disabled, request vanilla barter. |
 | `ALife_Shops 1` | Enable local water deliveries for this save. Use 0 to disable. |
 | `ALife_Deliveries` | Check the setting, bottles delivered to each shop and last attempt this session. |
 | `ALife_Deliveries 1` | Inspect a shop. Use 0 for Chet, 1 for Nash, 2 for Lacey and 3 for Cliff. |
@@ -193,7 +210,7 @@ A moving alias may have left its original coordinates. Use the interaction key f
 
 ## Limits of this build
 
-- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.10.0 module and lifecycle tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
+- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.11.0 module, trade and lifecycle tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
 - On roads without a survey or bake, map travel uses straight lines. A-Life attempts NPC placement at 9,216 units. Natural groups need safe ground, an available cell and enough approach distance. No placeholder is drawn while waiting unless diagnostic markers are enabled. Late arrivals try to start upstream. The encounter can be skipped if no suitable approach is available. Actual visibility depends on the engine, terrain and settings.
 - Water is strategic cargo. Stimpaks and caps belong to the encounter. A fall in carried water reduces the shipment, including losses to theft or native barter. Depositing extra goods never increases the shipment. A dead trader delivers nothing.
 - Live native crossings do not have a fixed walking timeout; short diagnostic paths retain the older limits (75 seconds close, 240 seconds distant). Interaction pauses movement for about 12 seconds. Corpses retire after roughly two minutes outside combat, on departure, time jumps or dismissal. A killed trader loses the shipment. Leader losses have persistent party replacement timers; survivor injuries and individual escort deaths are not permanent across reloads or replacements.
@@ -223,9 +240,11 @@ python tests/guest.py --quiet
 python tests/guest.py --quiet --split
 python tests/guest.py --pool
 python tests/guest.py --pool --split
+python tests/guest.py --market
+python tests/guest.py --market --split
 ```
 
-The first run tests the standalone core. The second runs all three Wasm components in separate stores with synthetic NVForever imports and checks ownership, patrol handoff, interrupted calls and fallback. The rejected setup messages are intentional. The pool tests additionally check settings, quota exhaustion, independent merchants, live-cap draining, delayed replacement, repeated native goals, outdoor loitering and same-actor departure. The quiet tests assert zero registered proxies, a natural handoff at 8,200 units, four-member combat and cargo accounting, and patrol kit allocation. To run the older WorldSim/alias/quest/survey regression suite, compile all packages with `cargo build --workspace --release --target wasm32-wasip2 --features debug-proxies`, copy the three resulting components into the corresponding mod.wasm paths in a temporary test directory, then run the guest harness there without `--quiet`. That feature deliberately reproduces legacy proxy rendering and two-member groups; never distribute those components. It exercises the actual Wasm exports and console functions, but cannot check visuals, engine scheduling or real save files.
+The first run tests the standalone core. The second runs all three Wasm components in separate stores with synthetic NVForever imports and checks ownership, patrol handoff, interrupted calls and fallback. The rejected setup messages are intentional. The market tests exercise retained panel events with real Wasm exports, mixed offers, cap conservation, stale stock, rollback, exact merchant identity, quota fallback, close/death/reload and settings. The pool tests additionally check settings, quota exhaustion, independent merchants, live-cap draining, delayed replacement, repeated native goals, outdoor loitering and same-actor departure. The quiet tests assert zero registered proxies, a natural handoff at 8,200 units, four-member combat and cargo accounting, and patrol kit allocation. To run the older WorldSim/alias/quest/survey regression suite, compile all packages with `cargo build --workspace --release --target wasm32-wasip2 --features debug-proxies`, copy the three resulting components into the corresponding mod.wasm paths in a temporary test directory, then run the guest harness there without `--quiet`. That feature deliberately reproduces legacy proxy rendering and two-member groups; never distribute those components. It exercises the actual Wasm exports and console functions, but cannot check visuals, engine scheduling or real save files.
 
 ## Baseline
 

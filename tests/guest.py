@@ -23,7 +23,7 @@ days = 0.0
 menu = False
 limit = 12
 serial = 0
-settings_values = {"live_party_limit":1, "native_pathing":False} if "--quiet" in sys.argv else {}
+settings_values = {"live_party_limit":1, "native_pathing":False, "custom_trade":False} if "--quiet" in sys.argv else {}
 notices = []
 
 
@@ -207,6 +207,156 @@ if split:
 # Production integration tests with separate merchant inventories and observed
 # actor poses. This exercises the actual component exports, not a scripted
 # recreation of A-Life's algorithms.
+if "--market" in sys.argv:
+    road.market_test=True
+    settings_values["native_pathing"]=False
+    settings_values["live_party_limit"]=2
+    settings_values["custom_trade"]=True
+    invoke("on-config-changed","custom_trade")
+    assert "ui-menu" in subscriptions
+    ctx=record(calling_ref=None,self_ref=None,unit="console")
+    def cmd(n,arg=None):
+        return invoke("call-function",n,[] if arg is None else [Variant("int",arg)],ctx).payload
+    def tick(n=1):
+        for _ in range(n): event("tick",.5)
+    def panel():
+        assert len(road.panels)==1,road.panels
+        return next(iter(road.panels))
+    def widgets():
+        return road.panels[panel()][1]
+    def ui(widget,kind="clicked",item="",token=None):
+        invoke("on-event-v03",Variant("ui-menu",record(
+            panel=record(token=panel() if token is None else token,kind="ui-panel"),
+            panel_key="alife-road-exchange", widget_id=widget, kind=kind,
+            int_value=0,float_value=0.,text_value=str(item),from_slot=0,to_slot=0)))
+    def select(widget,item): ui(widget,"list-selected",item)
+    def rows(widget):
+        return {int(x.id):x for x in widgets()[widget].kind.payload.items}
+    def activate(actor):
+        invoke("on-event-v02",Variant("custom-activate",record(target=actor,actor=20)))
+        tick(2)
+    def note():
+        return widgets()["notice"].kind.payload.text
+    event("new-game")
+    tick()
+    assert "queued" in cmd(9,0)
+    road.mojave=True
+    road.terrain=8364.
+    tick(4)
+    merchant=road.trader
+    road.bag.update({305:10,701:8,702:1,703:1,704:1})
+    road.equipped_items={704}
+    activate(merchant)
+    t=panel()
+    assert "road exchange open" in cmd(7),cmd(7)
+    assert set(rows("pack"))=={305,701},rows("pack")
+    assert {0x151A3,0x15169,305,306} <= set(rows("stock"))
+    assert road.panels[t][0].title.startswith("Road Exchange")
+    assert len(widgets()) == 18
+    assert "500 caps" in widgets()["pack-title"].kind.payload.text
+    assert "300 caps" in widgets()["stock-title"].kind.payload.text
+
+    # Build a combined offer in the modal menu: no real inventory mutations
+    # occur until the one explicit confirmation. Even while menu_mode is true,
+    # the UI event callback settles the exact bound merchant.
+    menu=True
+    initial=dict(road.bag)
+    stock=dict(road.merchant_stocks[merchant])
+    select("pack",305); ui("sell-5")
+    select("stock",0x151A3); ui("buy-5"); ui("buy-1")
+    select("requested",0x151A3); ui("buy-minus")
+    assert road.bag==initial and road.merchant_stocks[merchant]==stock
+    assert "You pay 35 caps" in widgets()["balance"].kind.payload.text
+    assert "Finish or cancel" in cmd(14,0)
+    ui("exchange")
+    assert "Exchange complete" in note(),note()
+    assert road.bag[15]==465 and road.bag[0x151A3]==5 and road.bag[305]==5
+    assert road.merchant_stocks[merchant][15]==335
+    assert road.merchant_stocks[merchant][0x151A3]==1 and road.merchant_stocks[merchant][305]==29
+    assert json.loads(saved["mojave"])["parties"][0]["cargo"]==1
+    before=dict(road.bag)
+    ui("exchange")
+    assert road.bag==before
+
+    # Stale stock changes and a refused mid-exchange mutation leave the
+    # other side's items and the caps unchanged.
+    select("stock",0x151A3); ui("buy-1")
+    road.merchant_stocks[merchant][0x151A3]=0
+    ui("exchange")
+    assert "Stock changed" in note() and road.bag==before,note()
+    select("pack",701); ui("sell-5")
+    old_player=dict(road.bag); old_stock=dict(road.merchant_stocks[merchant])
+    road.market_write_fail=road.market_writes+3
+    ui("exchange")
+    assert "restored" in note(),note()
+    assert {k:v for k,v in road.bag.items() if v}=={k:v for k,v in old_player.items() if v}
+    assert {k:v for k,v in road.merchant_stocks[merchant].items() if v}=={k:v for k,v in old_stock.items() if v}
+    road.market_write_fail=None
+    select("pack",701); ui("sell-1")
+    ui("exchange")
+    assert road.bag[15]==old_player[15]+7 and road.bag[701]==7
+
+    # A staged offer cancels on close, and an old panel token cannot commit
+    # against a subsequent menu or another merchant.
+    select("stock",306); ui("buy-5")
+    before=dict(road.bag)
+    ui("","panel-closed")
+    assert not road.panels and road.bag==before
+    menu=False
+    activate(merchant)
+    t2=panel()
+    assert t!=t2
+    select("stock",306); ui("buy-1")
+    ui("exchange",token=t)
+    assert road.bag==before
+    ui("clear")
+    assert not rows("requested")
+    ui("","panel-closed")
+    road.player.x+=600
+    assert "queued" in cmd(9,4)
+    tick(4)
+    second=road.trader
+    assert second != merchant
+    activate(second)
+    assert "450 caps" in widgets()["stock-title"].kind.payload.text
+    first_stock=dict(road.merchant_stocks[merchant])
+    select("stock",0x151A3); ui("buy-1"); ui("exchange")
+    assert road.merchant_stocks[merchant]==first_stock
+    assert road.merchant_stocks[second][0x151A3]==11
+    select("stock",306); ui("buy-1")
+    before=dict(road.bag)
+    # Death closes the modal immediately, even before the gameplay tick.
+    event("death",record(actor=second,killer=None))
+    assert not road.panels
+    ui("exchange",token=t2)
+    assert road.bag==before
+    tick(2)
+    assert "replacement due" in cmd(8,4)
+    # Missing panel quota safely falls back to direct dialogue.
+    road.panel_fail=True
+    activate(merchant)
+    assert not road.panels and road.talked[-1]==merchant
+    road.panel_fail=False
+    road.widget_fail=True
+    activate(merchant)
+    assert not road.panels and road.talked[-1]==merchant
+    road.widget_fail=False
+    activate(merchant)
+    assert road.panels
+    settings_values["custom_trade"]=False
+    invoke("on-config-changed","custom_trade")
+    assert not road.panels
+    activate(merchant)
+    assert road.talked[-1]==merchant and not road.panels
+    settings_values["custom_trade"]=True
+    invoke("on-config-changed","custom_trade")
+    activate(merchant)
+    assert road.panels
+    event("game-loaded")
+    assert not road.panels and not road.actors
+    print(f"Road Exchange UI, exact merchant binding, rollback and lifecycle passed. Peak shared fuel = {max(fuel):,}")
+    sys.exit(0)
+
 if "--pool" in sys.argv:
     import math
     ctx = record(calling_ref=None,self_ref=None,unit="console")
@@ -546,7 +696,7 @@ wagon().state = "materialized-online"
 road.visible = False
 tick(18)
 assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
-assert "0.10.0" in status_text() and "trader alias escort alias" in status_text()
+assert "0.11.0" in status_text() and "trader alias escort alias" in status_text()
 assert road.confidence == dict.fromkeys(road.actors, 4)
 guard = next(a for a in road.actors if a != road.trader)
 alias = road.aliases[road.trader]

@@ -39,7 +39,14 @@ impl Supplies {
         [
             ("water", price("Purified water", self.water, 10)),
             ("stim", price("Stimpak", self.stims, 35)),
-            ("trade", "Let's barter for your other goods.".into()),
+            (
+                "trade",
+                if settings::get().custom_trade {
+                    "Let's open the trade ledger.".into()
+                } else {
+                    "Let's barter for your other goods.".into()
+                },
+            ),
             ("road", "How's the road ahead?".into()),
             ("bye", "Safe travels.".into()),
         ]

@@ -107,6 +107,7 @@ impl CodeModV03 for Mojave {
         TALK_ID.set(
             script::register("ALife_Talk", &[], script::ParamType::Text).map_err(|e| e.message)?,
         );
+        events_v03::subscribe_v03(EventKindV03::UiMenu);
         events_v03::subscribe_v03(EventKindV03::SimAgentMaterialized);
         events_v03::subscribe_v03(EventKindV03::SimAgentDematerialized);
         script::register("ALife_Status", &[], script::ParamType::Text).map_err(|e| e.message)?;
@@ -231,7 +232,10 @@ impl CodeModV03 for Mojave {
 
     fn on_config_changed(_key: &str) {
         settings::reload();
-        SESSION.with_borrow_mut(|s| s.elapsed = 0.5);
+        SESSION.with_borrow_mut(|s| {
+            s.road.check_market();
+            s.elapsed = 0.5;
+        });
     }
 
     fn on_event(event: Event) {
@@ -263,7 +267,8 @@ impl CodeModV03 for Mojave {
         } else if let EventV02::CustomActivate(e) = event {
             if e.actor == nvforever_codemod::refs::player() {
                 SESSION.with_borrow_mut(|s| {
-                    s.road.request_trade(Some(e.target), true);
+                    s.road
+                        .request_trade(Some(e.target), !settings::get().custom_trade);
                 });
             }
         }
@@ -271,6 +276,13 @@ impl CodeModV03 for Mojave {
 
     fn on_event_v03(event: EventV03) {
         let (action, agent) = match event {
+            EventV03::UiMenu(e) => {
+                SESSION.with_borrow_mut(|s| {
+                    s.road.market_event(s.world.as_mut(), e);
+                    s.save();
+                });
+                return;
+            }
             EventV03::SimAgentMaterialized(a) => {
                 // Check the online snapshot on the next gameplay frame.
                 SESSION.with_borrow_mut(|s| s.elapsed = 0.5);
@@ -505,6 +517,9 @@ impl Session {
     }
 
     fn tick(&mut self, dt: f32) {
+        if self.road.market_open() {
+            self.road.check_market();
+        }
         if self.blocked || game_time::in_menu_mode() {
             return;
         }

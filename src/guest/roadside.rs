@@ -10,6 +10,7 @@ use nvforever_codemod::{
     },
 };
 
+mod market;
 mod navigation;
 mod supplies;
 use supplies::Supplies;
@@ -447,6 +448,8 @@ struct Stop {
     actor_cell: u32,
     probes: u8,
     supplies: Supplies,
+    market: Option<market::Market>,
+    trade_faulted: bool,
     activated: bool,
 }
 
@@ -470,6 +473,7 @@ impl Stop {
     }
 
     fn release(&mut self) {
+        self.close_market();
         self.orders.release();
         if let Err(e) = mod_scope::clear_layer(&self.morale()) {
             log::write(log::Level::Warn, &e.message);
@@ -685,6 +689,11 @@ impl Stop {
     }
 
     fn available(&self, dist: f32) -> Result<()> {
+        if self.trade_faulted {
+            return Err(
+                "Trade disabled following an inventory error. Reload the test save.".into(),
+            );
+        }
         if self.shop.0.is_empty() {
             return Err("No living trader".into());
         }
@@ -705,12 +714,12 @@ impl Stop {
         Ok(())
     }
 
-    fn interact(&mut self, talk: bool, dist: f32) -> Result<()> {
+    fn interact(&mut self, talk: bool, dist: f32, w: &World) -> Result<&'static str> {
         // A real E activation already passed the engine's reach check. A
         // moving alias can be well past its spawn point by the time we meet.
         let reached = std::mem::take(&mut self.activated);
         self.available(if reached { 0. } else { dist })?;
-        if !self.walk.bends.is_empty() {
+        if !self.walk.bends.is_empty() || self.continuous {
             if self.pause == 0 {
                 if let Some(pos) = self.trader.live.and_then(|id| refs::position(id).ok()) {
                     self.pos = pos;
@@ -724,13 +733,75 @@ impl Stop {
             self.pause = 24;
         }
         if talk {
-            return dialogue_audio::open_dialogue(self.trader.alias, ROOT).map_err(message);
+            return dialogue_audio::open_dialogue(self.trader.alias, ROOT)
+                .map(|()| "dialogue requested")
+                .map_err(message);
+        }
+        if settings::get().custom_trade {
+            if self.market.is_some() {
+                return Ok("road exchange open");
+            }
+            let info = self
+                .trader
+                .live
+                .ok_or_else(|| "Waiting for the merchant's live reference".to_owned())
+                .and_then(|id| market::Market::open(id, self.kit, w.parties[self.id], self.id));
+            match info {
+                Ok(panel) => {
+                    self.market = Some(panel);
+                    return Ok("road exchange open");
+                }
+                Err(why) => {
+                    log::write(
+                        log::Level::Warn,
+                        &format!("A-Life {why}; using direct purchase dialogue"),
+                    );
+                    return dialogue_audio::open_dialogue(self.trader.alias, ROOT)
+                        .map(|()| "trade panel unavailable; direct dialogue requested")
+                        .map_err(message);
+                }
+            }
         }
         rpg_economy::open_barter(self.trader.alias).map_err(message)?;
-        Ok(())
+        Ok("barter requested")
+    }
+
+    fn close_market(&mut self) {
+        if let Some(panel) = self.market.take() {
+            panel.close();
+            if self.pause > 0 {
+                self.pause = 1;
+            }
+        }
+    }
+
+    fn market_valid(&self) -> bool {
+        self.market.as_ref().is_some_and(|m| {
+            settings::get().custom_trade
+                && self.trader.live == Some(m.merchant())
+                && self.available(self.range()).is_ok()
+                && refs::base(m.merchant()).ok() == Some(self.trader.base)
+        })
+    }
+
+    fn market_event(&mut self, w: &mut World, e: nvforever_codemod::v03::UiMenuEvent) {
+        if !self.market_valid() {
+            self.close_market();
+            return;
+        }
+        self.reconcile(w);
+        if let Some(m) = self.market.as_mut() {
+            let stay = m.event(e);
+            self.trade_faulted |= m.faulted;
+            if !stay {
+                self.close_market();
+            }
+        }
+        self.reconcile(w);
     }
 
     fn close_shop(&mut self) {
+        self.close_market();
         self.shop.release();
         self.request = None;
         self.activated = false;
@@ -789,12 +860,17 @@ impl Stop {
         self.reconcile(w);
         let dist = self.range();
         if let Some(talk) = self.request.take() {
-            self.feedback = match self.interact(talk, dist) {
-                Ok(()) if talk => "dialogue requested".into(),
-                Ok(()) => "barter requested".into(),
+            self.feedback = match self.interact(talk, dist, w) {
+                Ok(status) => status.into(),
                 Err(e) => e,
             };
             log::write(log::Level::Info, &self.feedback);
+        }
+        if self.market.is_some() {
+            if self.market_valid() {
+                return Ok(true);
+            }
+            self.close_market();
         }
         if !dist.is_finite() || dist > fleet::STREAM_OUT {
             return Ok(false);
@@ -1139,6 +1215,9 @@ impl Lane {
     }
 
     pub fn end(&mut self) {
+        if let Some(stop) = &mut self.stop {
+            stop.close_market();
+        }
         self.request = None;
         self.end = true;
     }
@@ -1180,7 +1259,7 @@ impl Lane {
                 return "Wrong actor".into();
             }
         }
-        s.activated = target.is_some() && talk;
+        s.activated = target.is_some();
         s.request = Some(talk);
         s.feedback = "interaction queued".into();
         s.feedback.clone()
@@ -1231,6 +1310,7 @@ impl Lane {
         {
             return;
         }
+        s.close_market();
         s.request = None;
         s.orders.release();
         let mut accepted = 0;
@@ -1633,6 +1713,8 @@ impl Lane {
             probes: 2,
             supplies: Supplies::new(t, w.parties[id].cargo),
             activated: false,
+            market: None,
+            trade_faulted: false,
         };
         if let Err(e) = stop.register(t, w).and_then(|()| a.retire()) {
             stop.release();
@@ -1790,6 +1872,9 @@ impl Roadside {
         }
     }
     pub fn buy(&mut self, world: Option<&mut World>, item: i32) -> String {
+        if self.market_open() {
+            return "Finish or cancel the open exchange first".into();
+        }
         if cfg!(feature = "debug-proxies") {
             return self.lanes[0].buy(world, item);
         }
@@ -1797,6 +1882,9 @@ impl Roadside {
             .map_or_else(|| "No active shop".into(), |l| l.buy(world, item))
     }
     pub fn request_trade(&mut self, target: Option<u32>, talk: bool) -> String {
+        if self.market_open() {
+            return "Finish or cancel the open exchange first".into();
+        }
         if cfg!(feature = "debug-proxies") {
             return self.lanes[0].request_trade(target, talk);
         }
@@ -1810,6 +1898,16 @@ impl Roadside {
         world: Option<&mut World>,
         e: DialogueChoiceEvent,
     ) -> DialogueResponse {
+        if self.market_open() {
+            return DialogueResponse {
+                next_node_id: String::new(),
+                text: String::new(),
+                choices: vec![],
+                close: true,
+                audio_asset: None,
+                duration_secs: 0.,
+            };
+        }
         if cfg!(feature = "debug-proxies") {
             return self.lanes[0].dialogue(world, e);
         }
@@ -1825,6 +1923,36 @@ impl Roadside {
             },
         }
     }
+    pub fn market_open(&self) -> bool {
+        self.lanes
+            .iter()
+            .filter_map(|l| l.stop.as_ref())
+            .any(|s| s.market.is_some())
+    }
+
+    pub fn check_market(&mut self) {
+        for stop in self.lanes.iter_mut().filter_map(|l| l.stop.as_mut()) {
+            if stop.market.is_some() && !stop.market_valid() {
+                stop.close_market();
+            }
+        }
+    }
+
+    pub fn market_event(&mut self, w: Option<&mut World>, e: nvforever_codemod::v03::UiMenuEvent) {
+        let Some(w) = w else {
+            return;
+        };
+        // Exact panel token/owner (the host routes events only to this mod).
+        if let Some(s) = self
+            .lanes
+            .iter_mut()
+            .filter_map(|l| l.stop.as_mut())
+            .find(|s| s.market.as_ref().is_some_and(|m| m.matches(&e)))
+        {
+            s.market_event(w, e);
+        }
+    }
+
     pub fn travel(&mut self, w: &mut World) {
         for lane in &mut self.lanes {
             lane.travel(w);
@@ -1845,11 +1973,20 @@ impl Roadside {
         }
         let staged = self.lanes.iter().any(|lane| lane.request.is_some());
         let mut processed = false;
+        let mut market_open = self.market_open();
         for lane in &mut self.lanes {
+            if market_open {
+                if let Some(s) = &mut lane.stop {
+                    if s.market.is_none() {
+                        s.request = None;
+                    }
+                }
+            }
             if lane.busy() || lane.end {
                 let was_live = lane.stop.is_some();
                 let was_requested = lane.request.is_some();
                 lane.tick(w, agents, survey, fraction);
+                market_open |= lane.stop.as_ref().is_some_and(|s| s.market.is_some());
                 if (was_live || !lane.note.is_empty()) && !lane.busy() {
                     self.note = lane.note.clone();
                     if was_requested {

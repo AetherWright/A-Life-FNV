@@ -63,6 +63,16 @@ class Road:
         self.fights = []
         self.fail = None
         self.trader = None
+        self.panels = {}
+        self.panel_serial = 0
+        self.item_names = {0x151A3:"Purified water",0x15169:"Stimpak",305:"9mm round",306:"5.56mm round",701:"Scrap metal",702:"Quest medicine",703:"Worn rifle",704:"Equipped ammo"}
+        self.item_values = {305:4,306:8,701:10,702:20,703:100,704:2}
+        self.item_types = {701:"MISC",703:"WEAP",704:"AMMO"}
+        self.equipped_items = set()
+        self.panel_fail = False
+        self.widget_fail = False
+        self.market_write_fail = None
+        self.market_writes=0
 
     def resource(self, kind, value=None):
         self.serial += 1
@@ -140,6 +150,7 @@ class Road:
         assert getattr(self.bases[self.actors[self.trader]], "clone-from") == 0x15C4DA
         assert getattr(spec, "restock-hours") == 0
         self.stock = {s.item: s.count for s in spec.stock}
+        if getattr(self,'market_test',False): self.stock[15] = spec.caps
         self.merchant_stocks[self.trader] = self.stock
         return Variant("ok", self.resource("vendor"))
 
@@ -215,6 +226,9 @@ class Road:
                 return record(code="failed",message="addition refused")
             self.shelves[holder][item]=self.count(holder,item)+n
             return
+        self.market_writes += 1
+        if self.market_write_fail == self.market_writes:
+            return record(code="failed",message="market mutation refused")
         if self.fail == "noop" and holder == self.trader and item == 0x151A3:
             return
         if self.fail == "grant" and item != 15 and holder==20:
@@ -223,7 +237,10 @@ class Road:
         bag[item] = self.count(holder,item) + n
 
     def remove(self, holder, item, n, silent):
-        assert holder in self.merchant_stocks or (holder == 20 and item == 15)
+        assert holder in self.merchant_stocks or holder == 20
+        self.market_writes += 1
+        if self.market_write_fail == self.market_writes:
+            return record(code="failed",message="market mutation refused")
         bag = self.bag if holder==20 else self.merchant_stocks[holder]
         assert bag[item]>=n
         if self.fail=="debit" and holder==self.trader:
@@ -244,6 +261,26 @@ class Road:
         self.sandboxes.append((self.resolve_alias(actor),pos,radius))
         return self.order(actor)
 
+    def create_panel(self, spec):
+        assert spec.modal and spec.visible and spec.layout == "grid"
+        if self.panel_fail: return Variant("err",record(code="failed",message="UI quota"))
+        self.panel_serial += 1
+        self.panels[self.panel_serial]=(spec,{})
+        return Variant("ok",record(token=self.panel_serial,kind="ui-panel"))
+
+    def upsert_widget(self, panel, widget):
+        assert panel.kind == "ui-panel" and panel.token in self.panels
+        if self.widget_fail: return record(code="failed",message="widget refused")
+        self.panels[panel.token][1][getattr(widget,"widget-id")]=widget
+
+    def destroy_panel(self,panel):
+        assert panel.kind == "ui-panel"
+        del self.panels[panel.token]
+
+    def items(self,holder):
+        bag=self.bag if holder == 20 else self.merchant_stocks[holder]
+        return [record(item=item,count=qty) for item,qty in bag.items() if qty>0]
+
     def imports(self):
         return {
             "stage": lambda q: self.stage,
@@ -254,7 +291,7 @@ class Road:
                                     else "CELL" if f in (self.vendor_cell,self.indexed)
                                     else "CONT" if f==500
                                     else "FACT" if f in (301,302)
-                                    else "AMMO" if f in (305,306) else "ALCH"),
+                                    else "AMMO" if f in (305,306) else self.item_types.get(f,"ALCH")),
             "order-move-to": self.move,
             "order-patrol": self.patrol,
             "find-navmesh-path": lambda a,b: self.nav(a,b),
@@ -289,4 +326,13 @@ class Road:
             "release-handle": self.release,
             "open-barter": lambda actor: self.opened.append(self.resolve_alias(actor)),
             "count": self.count,
+            "items": self.items,
+            "name": self.item_names.get,
+            "value": self.item_values.get,
+            "keywords-or-flags": lambda item: ["Quest Item"] if item == 702 else [],
+            "equipped": lambda actor: list(self.equipped_items) if actor == 20 else [],
+            "create-panel": self.create_panel,
+            "upsert-widget": self.upsert_widget,
+            "destroy-panel": self.destroy_panel,
+            "set-panel-visible": lambda panel,visible: None,
         }
