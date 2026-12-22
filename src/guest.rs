@@ -439,6 +439,12 @@ impl CodeModV03 for Mojave {
                 let Some(w) = &s.world else {
                     return Ok(Value::Text(s.status()));
                 };
+                if (12..map::PARTY_COUNT).contains(&index) && !w.ranger_available(index) {
+                    return Ok(Value::Text(
+                        "Ranger slot unavailable. Re-bake station links and Ranger NPC forms."
+                            .into(),
+                    ));
+                }
                 if w.locked(index) {
                     return Ok(Value::Text("Locked by vMojave. Check ALife_Gates".into()));
                 }
@@ -464,15 +470,16 @@ impl CodeModV03 for Mojave {
             return SESSION.with_borrow(|s| {
                 let Some(w) = &s.world else { return Ok(Value::Text(s.status())); };
                 let Some(p) = index.and_then(|i| w.parties.get(i)) else {
-                    return Ok(Value::Text("Use ALife_Track 0 through 11".into()));
+                    return Ok(Value::Text("Use ALife_Track 0 through 15".into()));
                 };
                 let (from,to) = p.endpoints();
                 let i = index.unwrap();
+                if i >= 12 && !w.ranger_available(i) { return Ok(Value::Text(format!("{} | unavailable (station geometry or NPC base missing)",Formation::of(i).label()))); }
                 let supply = if let Some(at) = w.replacement_due(i) { return Ok(Value::Text(format!("{} | replacement due in {} game minutes", Formation::of(i).label(), at.saturating_sub(w.cursor)*10))); } else if w.locked(i) {" | locked by vMojave"} else if (6..8).contains(&i) && w.short[i-6] { " | short of supplies" } else { "" };
                 let reserve = w.merchant_stock(i).and_then(|s|s.reserve.as_ref()).map_or_else(String::new, |r|format!(" | {} reserved issue items",r.values().sum::<u32>()));
-                Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{} | road {} | size {} | capacity {}{reserve}",
-                    Formation::of(i).label(), p.role, TOWNS[from].0, TOWNS[to].0, p.progress, ROADS[p.road].2,
-                    p.cargo,w.risk[p.road],w.stock[to],CAP,p.road,party_size(i),cargo_capacity(i))))
+                Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{} | road {} | size {} | capacity {}{reserve}{}",
+                    Formation::of(i).label(), p.role, TOWNS[from].0, TOWNS[to].0, p.progress, p.duration(),
+                    p.cargo,w.risk[p.road],w.stock[to],CAP,p.road,party_size(i),cargo_capacity(i),w.convoy_report(i))))
             });
         }
         Ok(Value::Text(SESSION.with_borrow(Session::status)))
@@ -503,7 +510,7 @@ impl Session {
             env!("CARGO_PKG_VERSION"),
             self.road.status(),
             self.active,
-            w.parties.len(),
+            w.roster_count(),
             fleet::PROJECTION_LABEL,
             w.cursor,
             w.stats.delivered,
@@ -553,12 +560,16 @@ impl Session {
         }
         let now = time as u64;
         let first = self.world.is_none();
+        let mut fresh = false;
         if first {
             self.survey.load();
             self.traffic.discover();
             self.world = match storage::get(KEY) {
                 Some(data) => World::restore(&data),
-                None => Some(World::new(now)),
+                None => {
+                    fresh = true;
+                    Some(World::new(now))
+                }
             };
         }
         let Some(w) = self.world.as_mut() else {
@@ -569,6 +580,12 @@ impl Session {
             );
             return;
         };
+        if first {
+            self.survey.configure(w);
+            if fresh {
+                w.seed_convoy_corridor();
+            }
+        }
         let changed = now > w.cursor;
         // Skip intermediate catch-up hops after sleep or fast travel.
         let jumped = now.saturating_sub(w.cursor) > 1;
@@ -621,6 +638,9 @@ impl Session {
                     length,
                 )
             } else {
+                if id >= 12 {
+                    continue;
+                }
                 let [x, y] = p.position(fraction);
                 let z = spatial_query::sample_terrain_height(x, y)
                     .filter(|z| z.is_finite())
@@ -638,7 +658,7 @@ impl Session {
             }
             // Engine routes wrap. Give it only the next short target and
             // correct by distance along the road on the next projection.
-            let speed = (length * scale / (600. * f32::from(ROADS[p.road].2))).clamp(0., 2000.);
+            let speed = (length * scale / (600. * f32::from(p.duration()))).clamp(0., 2000.);
             rows.push(fleet::Projection {
                 id,
                 pos: fleet::coords(pos),

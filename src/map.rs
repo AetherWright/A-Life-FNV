@@ -1,6 +1,9 @@
 //! Exterior cell centers from NVForever's v0.10.1 tools/stress/stress/tour.py.
 //! Links are strategic abstractions. None of these lines are walkable paths.
-pub const TOWNS: [(&str, i32, i32); 8] = [
+pub const LEGACY_TOWNS: usize = 8;
+pub const LEGACY_ROADS: usize = 10;
+pub const PARTY_COUNT: usize = 16;
+pub const TOWNS: [(&str, i32, i32); 15] = [
     ("Goodsprings", -18, 0),
     ("Primm", -14, -14),
     ("Mojave Outpost", -21, -25),
@@ -9,10 +12,19 @@ pub const TOWNS: [(&str, i32, i32); 8] = [
     ("McCarran Gate", -5, 18),
     ("Nellis Approach", 6, 29),
     ("Jacobstown", -27, 22),
+    // These labels have no guessed coordinates. Only baked geometry can
+    // activate the Ranger network.
+    ("Ranger Station Alpha", 0, 0),
+    ("Ranger Station Bravo", 0, 0),
+    ("Ranger Station Charlie", 0, 0),
+    ("Ranger Station Delta", 0, 0),
+    ("Ranger Station Echo", 0, 0),
+    ("Ranger Station Foxtrot", 0, 0),
+    ("Camp Golf", 0, 0),
 ];
 
 // Endpoint indices, travel time in ten-minute steps. Order is part of save v1.
-pub const ROADS: [(usize, usize, u8); 10] = [
+pub const ROADS: [(usize, usize, u8); 21] = [
     (0, 1, 12),
     (1, 2, 10),
     (2, 3, 11),
@@ -23,6 +35,17 @@ pub const ROADS: [(usize, usize, u8); 10] = [
     (5, 7, 21),
     (7, 0, 19),
     (0, 5, 18),
+    (8, 9, 12),
+    (9, 10, 20),
+    (10, 11, 12),
+    (11, 12, 12),
+    (12, 13, 20),
+    (13, 8, 16),
+    (14, 8, 10),
+    (14, 9, 10),
+    (14, 11, 10),
+    (14, 12, 16),
+    (14, 13, 18),
 ];
 
 pub fn center(town: usize) -> [f32; 2] {
@@ -38,6 +61,8 @@ pub enum Formation {
     NcrPatrol,
     LegionPatrol,
     Raider,
+    PatrolRanger,
+    VeteranRanger,
 }
 
 impl Formation {
@@ -46,6 +71,8 @@ impl Formation {
             1 | 3 => Self::NcrSupply,
             6 | 7 => Self::NcrPatrol,
             8 => Self::LegionPatrol,
+            12..=14 => Self::PatrolRanger,
+            15 => Self::VeteranRanger,
             0..=5 => Self::Civilian,
             _ => Self::Raider,
         }
@@ -57,6 +84,8 @@ impl Formation {
             Self::NcrPatrol => "NCR patrol",
             Self::LegionPatrol => "Legion patrol",
             Self::Raider => "Raiders",
+            Self::PatrolRanger => "NCR Ranger patrol",
+            Self::VeteranRanger => "NCR Veteran Ranger patrol",
         }
     }
     pub fn merchant(self) -> bool {
@@ -82,7 +111,7 @@ pub fn contract(id: usize, town: usize) -> Option<usize> {
     reached[b] = true;
     for _ in 0..TOWNS.len() {
         let prev = reached;
-        for (i, &(x, y, _)) in ROADS.iter().enumerate() {
+        for (i, &(x, y, _)) in ROADS[..LEGACY_ROADS].iter().enumerate() {
             if prev[x] {
                 reached[y] = true;
             }
@@ -91,6 +120,48 @@ pub fn contract(id: usize, town: usize) -> Option<usize> {
             }
             if reached[town] {
                 return Some(i);
+            }
+        }
+    }
+    None
+}
+
+pub const fn live_slot(id: usize) -> bool {
+    id < 9 || (id >= 12 && id < PARTY_COUNT)
+}
+
+/// Deterministic shortest path over validated edges only.
+pub fn next_road(from: usize, to: usize, costs: &[u32; ROADS.len()]) -> Option<usize> {
+    if from == to {
+        return None;
+    }
+    let mut distance = [u32::MAX; TOWNS.len()];
+    let mut used = [false; TOWNS.len()];
+    let mut first = [None; TOWNS.len()];
+    distance[from] = 0;
+    for _ in TOWNS {
+        let node = (0..TOWNS.len())
+            .filter(|&i| !used[i] && distance[i] != u32::MAX)
+            .min_by_key(|&i| (distance[i], i))?;
+        if node == to {
+            return first[node];
+        }
+        used[node] = true;
+        for (i, &(a, b, _)) in ROADS.iter().enumerate() {
+            if costs[i] == 0 {
+                continue;
+            }
+            let n = if a == node {
+                b
+            } else if b == node {
+                a
+            } else {
+                continue;
+            };
+            let d = distance[node].saturating_add(costs[i]);
+            if d < distance[n] {
+                distance[n] = d;
+                first[n] = if node == from { Some(i) } else { first[node] };
             }
         }
     }

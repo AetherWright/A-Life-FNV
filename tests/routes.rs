@@ -31,7 +31,7 @@ fn distances_and_corners_are_symmetric() {
 
 #[test]
 fn all_ten_links_support_either_recording_direction() {
-    for (i, &(a, b, _)) in ROADS.iter().enumerate() {
+    for (i, &(a, b, _)) in ROADS[..10].iter().enumerate() {
         let [x, y] = center(a);
         let [u, v] = center(b);
         let points: Vec<_> = (0..=500)
@@ -155,4 +155,36 @@ fn optional_catalog_preserves_old_lanes_and_rejects_bad_ids() {
     assert_eq!(baked_form(&bytes, 4), None);
     bytes.pop();
     assert_eq!(baked_form(&bytes, 0), None);
+}
+
+#[test]
+fn ranger_extension_requires_exact_connected_anchors_and_no_trailing_data() {
+    use alife_fnv::routes::ranger_trails;
+    let mut data = b"ALR1".to_vec();
+    data.extend([0; 20]);
+    // Empty but correctly framed atlas payload, then the optional new section.
+    data.extend(b"AIDX");
+    data.extend(1u32.to_le_bytes());
+    data.push(1);
+    data.extend(b"ARGR\x01");
+    for i in 0..7u32 {
+        data.extend((100 + i).to_le_bytes());
+        for v in [i as f32 * 500., 0., 8000.] {
+            data.extend(v.to_le_bytes());
+        }
+    }
+    data.extend(2u16.to_le_bytes());
+    for p in [[0f32, 0., 8000.], [500., 0., 8000.]] {
+        for v in p {
+            data.extend(v.to_le_bytes());
+        }
+    }
+    data.extend([0; 20]);
+    assert_eq!(
+        ranger_trails(&data).unwrap()[10].as_ref().unwrap().length(),
+        500.
+    );
+    assert!(ranger_trails(&data[..data.len() - 1]).is_none());
+    data.push(0);
+    assert!(ranger_trails(&data).is_none());
 }

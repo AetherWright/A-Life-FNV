@@ -1,6 +1,6 @@
 //! Measured road geometry. Time, deliveries and encounters remain in ten-minute
 //! units. The display maps that progress to distance along the same line both ways.
-use crate::map::{center, ROADS};
+use crate::map::{center, LEGACY_ROADS, ROADS, TOWNS};
 
 pub type Point = [f32; 3];
 pub const LIMIT: usize = 1536;
@@ -48,6 +48,9 @@ impl Trail {
     }
 
     fn validate(road: usize, mut points: Vec<Point>, detour: f32) -> Option<Self> {
+        if road >= LEGACY_ROADS {
+            return None;
+        }
         let &(a, b, _) = ROADS.get(road)?;
         if near(*points.first()?, b) {
             points.reverse();
@@ -174,7 +177,7 @@ pub fn grid_cell(bytes: &[u8], x: i16, y: i16) -> Option<u32> {
 pub fn baked(road: usize, bytes: &[u8]) -> Option<Trail> {
     let mut data = split_bake(bytes)?.1.strip_prefix(b"ALR1")?;
     let mut target = None;
-    for i in 0..ROADS.len() {
+    for i in 0..LEGACY_ROADS {
         let (count, body) = data.split_at_checked(2)?;
         let n = u16::from_le_bytes(count.try_into().ok()?) as usize;
         if n > LIMIT {
@@ -192,17 +195,17 @@ pub fn baked(road: usize, bytes: &[u8]) -> Option<Trail> {
 
 // Local FalloutNV.esm IDs, not load-order-dependent runtime form IDs.
 // A valid optional AFID trailer follows the ten ALR1 lanes.
-fn trailer_parts(data: &[u8]) -> Option<(&[u8], &[u8])> {
+fn trailer_parts(data: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let (forms, tail) = if let Some(body) = data.strip_prefix(b"AFID") {
         let (&count, rows) = body.split_first()?;
-        if count > 17 {
+        if count > 22 {
             return None;
         }
         let (entries, tail) = rows.split_at_checked(count as usize * 5)?;
         let mut seen = 0u32;
         for row in entries.as_chunks::<5>().0 {
             let (slot, id) = (row[0], u32::from_le_bytes(row[1..].try_into().ok()?));
-            if slot >= 17 || seen & (1 << slot) != 0 || !(1..=0x00ff_ffff).contains(&id) {
+            if slot >= 22 || seen & (1 << slot) != 0 || !(1..=0x00ff_ffff).contains(&id) {
                 return None;
             }
             seen |= 1 << slot;
@@ -212,19 +215,21 @@ fn trailer_parts(data: &[u8]) -> Option<(&[u8], &[u8])> {
         (&[][..], data)
     };
     if tail.is_empty() {
-        return Some((forms, tail));
+        return Some((forms, tail, tail));
     }
     let body = tail.strip_prefix(b"AIDX")?;
     let (size, payload) = body.split_at_checked(4)?;
-    if u32::from_le_bytes(size.try_into().ok()?) as usize != payload.len() {
+    let (atlas, rest) =
+        payload.split_at_checked(u32::from_le_bytes(size.try_into().ok()?) as usize)?;
+    if !rest.is_empty() && !rest.starts_with(b"ARGR") {
         return None;
     }
-    Some((forms, payload))
+    Some((forms, atlas, rest))
 }
 
-fn trailers(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+fn trailers(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let mut data = split_bake(bytes)?.1.strip_prefix(b"ALR1")?;
-    for _ in ROADS {
+    for _ in 0..LEGACY_ROADS {
         let (count, body) = data.split_at_checked(2)?;
         let n = u16::from_le_bytes(count.try_into().ok()?) as usize;
         if n > LIMIT {
@@ -236,7 +241,7 @@ fn trailers(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 pub fn baked_form(bytes: &[u8], role: u8) -> Option<u32> {
-    let (forms, _) = trailers(bytes)?;
+    let (forms, _, _) = trailers(bytes)?;
     forms
         .as_chunks::<5>()
         .0
@@ -247,6 +252,69 @@ pub fn baked_form(bytes: &[u8], role: u8) -> Option<u32> {
 
 /// Independent optional atlas. Old ALR2 files have no extension.
 pub fn atlas_data(bytes: &[u8]) -> Option<&[u8]> {
-    let (_, data) = trailers(bytes)?;
+    let (_, data, _) = trailers(bytes)?;
     (!data.is_empty()).then_some(data)
+}
+
+/// Station anchors and lane geometry are generated together. Fail closed on
+/// absent markers, unmatched endpoints, excessive gaps or trailing data.
+pub fn ranger_trails(bytes: &[u8]) -> Option<[Option<Trail>; ROADS.len()]> {
+    let (_, _, data) = trailers(bytes)?;
+    let mut d = data.strip_prefix(b"ARGR")?;
+    let (&version, rest) = d.split_first()?;
+    if version != 1 {
+        return None;
+    }
+    d = rest;
+    let mut anchors = [None; TOWNS.len()];
+    for anchor in &mut anchors[crate::map::LEGACY_TOWNS..] {
+        let (row, rest) = d.split_at_checked(16)?;
+        d = rest;
+        let id = u32::from_le_bytes(row[..4].try_into().ok()?);
+        let p: Point = std::array::from_fn(|i| {
+            f32::from_le_bytes(row[4 + i * 4..8 + i * 4].try_into().unwrap())
+        });
+        if id == 0 {
+            continue;
+        }
+        if id > 0xffffff || p.iter().any(|v| !v.is_finite() || v.abs() > 500000.) {
+            return None;
+        }
+        *anchor = Some(p);
+    }
+    let mut out = std::array::from_fn(|_| None);
+    for i in LEGACY_ROADS..ROADS.len() {
+        let (count, rest) = d.split_at_checked(2)?;
+        let n = u16::from_le_bytes(count.try_into().ok()?) as usize;
+        if n == 1 || n > LIMIT {
+            return None;
+        }
+        let (raw, rest) = rest.split_at_checked(n * 12)?;
+        d = rest;
+        if n == 0 {
+            continue;
+        }
+        let points: Vec<Point> = raw
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|r| {
+                std::array::from_fn(|j| f32::from_le_bytes(r[j * 4..j * 4 + 4].try_into().unwrap()))
+            })
+            .collect();
+        let (a, b, _) = ROADS[i];
+        let (a, b) = (anchors[a]?, anchors[b]?);
+        if distance(points[0], a) > 300.
+            || distance(*points.last()?, b) > 300.
+            || points.windows(2).any(|p| distance(p[0], p[1]) > GAP)
+        {
+            return None;
+        }
+        let trail = Trail::new(points)?;
+        if trail.length() > (distance(a, b) * 4.).max(3000.) {
+            return None;
+        }
+        out[i] = Some(trail);
+    }
+    d.is_empty().then_some(out)
 }

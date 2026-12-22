@@ -170,3 +170,34 @@ pub(super) fn ensure_escort_kit(actor: u32) {
         add(RIFLE, 1);
     }
 }
+
+/// Keep inherited weapons when present. Give the clone its appropriate
+/// vanilla Ranger armor; fill equipment gaps without a second issue.
+pub(super) fn ensure_ranger_kit(actor: u32, veteran: bool) {
+    for role in if veteran { &[20, 21][..] } else { &[19][..] } {
+        if let Ok(form) = super::baked_id(*role, "ARMO") {
+            if inventory::count(actor, form) == 0 {
+                let _ = inventory::add(actor, form, 1, true);
+            }
+            if inventory::count(actor, form) > 0 {
+                let _ = actors::equip(actor, form, true);
+            }
+        }
+    }
+    let has_weapon = inventory::items(actor)
+        .iter()
+        .any(|r| r.count > 0 && forms::form_type(r.item).is_ok_and(|t| t == "WEAP"))
+        || actors::equipped(actor)
+            .iter()
+            .any(|&id| forms::form_type(id).is_ok_and(|t| t == "WEAP"));
+    if !has_weapon {
+        if let Some(ammo) = item(AMMO) {
+            let _ = inventory::add(actor, ammo, 48, true);
+        }
+        if let Some(rifle) = item(RIFLE) {
+            if inventory::add(actor, rifle, 1, true).is_ok() {
+                let _ = actors::equip(actor, rifle, true);
+            }
+        }
+    }
+}

@@ -5,7 +5,7 @@ pub mod routes;
 pub mod trade;
 pub mod warehouse;
 pub use map::Formation;
-use map::{center, ROADS, TOWNS};
+use map::{center, live_slot, LEGACY_ROADS, LEGACY_TOWNS, PARTY_COUNT, ROADS, TOWNS};
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_arch = "wasm32")]
@@ -34,6 +34,8 @@ pub fn party_size(id: usize) -> usize {
     match Formation::of(id) {
         Formation::NcrSupply if id == 1 => 5,
         Formation::NcrSupply => 6,
+        Formation::PatrolRanger => 3,
+        Formation::VeteranRanger => 4,
         _ => 2 + ((id / 2 + id / 6) % 3),
     }
 }
@@ -67,6 +69,11 @@ pub struct Party {
     progress: u8,
     cargo: u8,
     cooldown: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    duration: u8,
+}
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }
 
 impl Party {
@@ -78,6 +85,14 @@ impl Party {
             progress: 0,
             cargo,
             cooldown: 0,
+            duration: 0,
+        }
+    }
+    pub fn duration(&self) -> u8 {
+        if self.duration == 0 {
+            ROADS[self.road].2
+        } else {
+            self.duration
         }
     }
     pub fn role(&self) -> Role {
@@ -96,7 +111,7 @@ impl Party {
     }
     fn offset(&self) -> u8 {
         if self.reverse {
-            ROADS[self.road].2 - self.progress
+            self.duration() - self.progress
         } else {
             self.progress
         }
@@ -106,7 +121,11 @@ impl Party {
         let [ax, ay] = center(from);
         let [bx, by] = center(to);
         let len = (bx - ax).hypot(by - ay);
-        [(bx - ax) / len, (by - ay) / len]
+        if len > 0. {
+            [(bx - ax) / len, (by - ay) / len]
+        } else {
+            [0., 0.]
+        }
     }
 
     /// Fractional motion is display-only. Arrivals spend a step at the hub.
@@ -114,7 +133,7 @@ impl Party {
         let (from, to) = self.endpoints();
         let a = center(from);
         let b = center(to);
-        let t = ((self.progress as f32 + fraction) / ROADS[self.road].2 as f32).clamp(0., 1.);
+        let t = ((self.progress as f32 + fraction) / self.duration() as f32).clamp(0., 1.);
         std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
     }
 }
@@ -133,7 +152,7 @@ pub struct World {
     stock: [u8; TOWNS.len()],
     risk: [u8; ROADS.len()],
     traffic: [u8; ROADS.len()],
-    parties: [Party; 12],
+    parties: [Party; PARTY_COUNT],
     stats: Stats,
     #[serde(default, skip_serializing_if = "no_merchant_stock")]
     merchant_stock: [Option<warehouse::MerchantStock>; 6],
@@ -141,17 +160,32 @@ pub struct World {
     #[serde(default)]
     visited: [bool; 6],
     #[serde(default)]
-    patrol_seen: [bool; 3],
+    patrol_seen: [bool; PARTY_COUNT - 6],
     #[serde(default, skip_serializing_if = "no_replacements")]
-    replacement_at: [u64; 9],
+    replacement_at: [u64; PARTY_COUNT],
     #[serde(default, skip_serializing_if = "no_replacements")]
-    hub_until: [u64; 9],
+    hub_until: [u64; PARTY_COUNT],
     #[serde(default)]
     short: [bool; 2],
     #[serde(default)]
     retail: Retail,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     gates: bool,
+    // Convoy objective persists through intermediate hub visits and saves.
+    #[serde(default = "convoy_targets")]
+    convoy_targets: [usize; 2],
+    #[serde(default)]
+    ranger_started: [bool; 4],
+    #[serde(default)]
+    veteran_hops: u8,
+    #[serde(default)]
+    hub_exports: [u64; 2],
+    #[serde(default)]
+    hub_imports: [u64; 2],
+    #[serde(default)]
+    accounts: Accounts,
+    #[serde(skip)]
+    network: Network,
     // Recompute from the loaded quest before advancing. Never persist quest state.
     #[serde(skip)]
     outpost_locked: bool,
@@ -161,18 +195,59 @@ fn no_merchant_stock(values: &[Option<warehouse::MerchantStock>; 6]) -> bool {
     values.iter().all(Option::is_none)
 }
 
-fn no_replacements(values: &[u64; 9]) -> bool {
+fn no_replacements(values: &[u64; PARTY_COUNT]) -> bool {
     values.iter().all(|&n| n == 0)
 }
 
+fn convoy_targets() -> [usize; 2] {
+    [5, 2]
+}
+
+// Abstract operational funds, separate from personal merchant inventories.
+const BUY_PRICE: u32 = 6;
+const SELL_PRICE: u32 = 8;
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Accounts {
+    town: [u32; LEGACY_TOWNS],
+    convoy: [u32; 2],
+}
+impl Default for Accounts {
+    fn default() -> Self {
+        Self {
+            town: [240; LEGACY_TOWNS],
+            convoy: [120; 2],
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Network {
+    costs: [u32; ROADS.len()],
+    corridor: [bool; LEGACY_ROADS],
+    ranger_forms: [bool; 2],
+    patrol_priority: [u8; ROADS.len()],
+    reserves: [u8; LEGACY_TOWNS],
+}
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            costs: [0; ROADS.len()],
+            corridor: [false; LEGACY_ROADS],
+            ranger_forms: [false; 2],
+            patrol_priority: [0; ROADS.len()],
+            reserves: [20; LEGACY_TOWNS],
+        }
+    }
+}
 impl World {
     pub fn new(cursor: u64) -> Self {
         use Role::*;
         Self {
             version: 1,
             cursor,
-            stock: [24, 8, 36, 6, 9, 30, 12, 12],
-            risk: [2, 1, 3, 5, 4, 2, 1, 2, 2, 7],
+            stock: [24, 8, 36, 6, 9, 30, 12, 12, 16, 16, 16, 16, 16, 16, 24],
+            risk: [
+                2, 1, 3, 5, 4, 2, 1, 2, 2, 7, 2, 3, 2, 3, 3, 2, 1, 1, 2, 2, 2,
+            ],
             traffic: [0; ROADS.len()],
             parties: [
                 Party::new(Caravan, 0, false, cargo_capacity(0)),
@@ -187,17 +262,172 @@ impl World {
                 Party::new(Raider, 0, true, 0),
                 Party::new(Raider, 2, true, 0),
                 Party::new(Raider, 4, false, 0),
+                Party::new(Patrol, 10, false, 0),
+                Party::new(Patrol, 12, false, 0),
+                Party::new(Patrol, 14, false, 0),
+                Party::new(Patrol, 16, false, 0),
             ],
             stats: Stats::default(),
             merchant_stock: std::array::from_fn(|_| None),
             visited: [false; 6],
-            patrol_seen: [false; 3],
-            replacement_at: [0; 9],
-            hub_until: [0; 9],
+            patrol_seen: [false; PARTY_COUNT - 6],
+            replacement_at: [0; PARTY_COUNT],
+            hub_until: [0; PARTY_COUNT],
             short: [false; 2],
             retail: Retail::default(),
             gates: false,
             outpost_locked: false,
+            convoy_targets: convoy_targets(),
+            ranger_started: [false; 4],
+            veteran_hops: 0,
+            hub_exports: [0; 2],
+            hub_imports: [0; 2],
+            network: Network::default(),
+            accounts: Accounts::default(),
+        }
+    }
+    fn convoy_slot(id: usize) -> Option<usize> {
+        match id {
+            1 => Some(0),
+            3 => Some(1),
+            _ => None,
+        }
+    }
+    fn through(&self, id: usize) -> bool {
+        Self::convoy_slot(id).is_some() && self.network.corridor.iter().any(|&b| b)
+    }
+    pub fn delivery_amount(&self, id: usize) -> u8 {
+        let p = &self.parties[id];
+        let town = p.endpoints().1;
+        let target: u8 = if self.through(id) {
+            self.network.reserves[town]
+        } else {
+            CAP
+        };
+        let room = target.saturating_sub(self.stock[town]);
+        let affordable = if self.through(id) {
+            let slot = Self::convoy_slot(id).unwrap();
+            (self.accounts.town[town] / SELL_PRICE)
+                .min((4096 - self.accounts.convoy[slot]) / SELL_PRICE)
+                .min(255) as u8
+        } else {
+            u8::MAX
+        };
+        p.cargo.min(room).min(affordable)
+    }
+    pub fn convoy_report(&self, id: usize) -> String {
+        Self::convoy_slot(id).map_or(String::new(), |s| {
+            format!(
+                " | objective {} | hub pickup {} drop {} | operating caps {}",
+                if self.through(id) {
+                    TOWNS[self.convoy_targets[s]].0
+                } else {
+                    "local route"
+                },
+                self.hub_exports[s],
+                self.hub_imports[s],
+                self.accounts.convoy[s]
+            )
+        })
+    }
+    pub fn ranger_available(&self, id: usize) -> bool {
+        id >= 12 && !self.locked(id)
+    }
+    pub fn roster_count(&self) -> usize {
+        12 + (12..PARTY_COUNT)
+            .filter(|&id| self.ranger_available(id))
+            .count()
+    }
+    fn ranger_seed(&self, id: usize) -> Option<Party> {
+        let start = [8, 10, 12, 14][id - 12];
+        let edges = (LEGACY_ROADS..ROADS.len()).filter(|&r| self.network.costs[r] != 0);
+        let r = edges
+            .clone()
+            .filter(|&r| {
+                let (a, b, _) = ROADS[r];
+                a == start || b == start
+            })
+            .min_by_key(|&r| (self.network.costs[r], r))?;
+        let (a, b, _) = ROADS[r];
+        Some(Party {
+            duration: self.ranger_duration(r),
+            ..Party::new(Role::Patrol, r, b == start && a != start, 0)
+        })
+    }
+    fn ranger_duration(&self, r: usize) -> u8 {
+        (self.network.costs[r].saturating_mul(512).div_ceil(3000)).clamp(4, 96) as u8
+    }
+    fn convoy_seed(&self, id: usize) -> Option<Party> {
+        let slot = Self::convoy_slot(id)?;
+        if !self.through(id) {
+            return None;
+        }
+        let (from, to) = if slot == 0 { (2, 5) } else { (5, 2) };
+        let mut costs = self.network.costs;
+        for (r, c) in costs.iter_mut().enumerate() {
+            if !self.network.corridor.get(r).copied().unwrap_or(false) {
+                *c = 0;
+            }
+        }
+        let r = map::next_road(from, to, &costs)?;
+        Some(Party::new(
+            Role::Caravan,
+            r,
+            ROADS[r].1 == from,
+            cargo_capacity(id),
+        ))
+    }
+    pub fn configure_reserves(&mut self, reserves: [u8; LEGACY_TOWNS]) {
+        self.network.reserves = reserves.map(|r| r.clamp(20, 24));
+    }
+    pub fn seed_convoy_corridor(&mut self) {
+        for id in [1, 3] {
+            if let Some(p) = self.convoy_seed(id) {
+                self.parties[id] = p;
+            }
+        }
+    }
+    /// Transient, immutable map facts; strategic state and stock are saved.
+    /// Zero = no verified connection. Both convoys use one reversible corridor.
+    pub fn configure_network(
+        &mut self,
+        costs: [u32; ROADS.len()],
+        ranger_forms: [bool; 2],
+        priority: [u8; ROADS.len()],
+    ) {
+        if cfg!(feature = "debug-proxies") {
+            return;
+        }
+        self.network = Network {
+            costs,
+            ranger_forms,
+            patrol_priority: priority,
+            ..Network::default()
+        };
+        let mut town = 2;
+        let mut corridor = [false; LEGACY_ROADS];
+        for _ in 0..LEGACY_TOWNS {
+            if town == 5 {
+                self.network.corridor = corridor;
+                break;
+            }
+            let Some(r) = map::next_road(town, 5, &costs).filter(|&r| r < LEGACY_ROADS) else {
+                break;
+            };
+            if corridor[r] {
+                break;
+            }
+            corridor[r] = true;
+            let (a, b, _) = ROADS[r];
+            town = if a == town { b } else { a };
+        }
+        for id in 12..PARTY_COUNT {
+            if !self.ranger_started[id - 12] && ranger_forms[0] && (id != 15 || ranger_forms[1]) {
+                if let Some(seed) = self.ranger_seed(id) {
+                    self.parties[id] = seed;
+                    self.ranger_started[id - 12] = true;
+                }
+            }
         }
     }
     pub fn cursor(&self) -> u64 {
@@ -240,9 +470,40 @@ impl World {
         if bytes.len() > 65536 {
             return None;
         }
-        let w: Self = serde_json::from_slice(bytes).ok()?;
         let initial = Self::new(0);
+        // v1 saves retain all original IDs and arrays. Append only the new
+        // slots to exact legacy-sized arrays; malformed lengths still fail.
+        let mut data: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let defaults = serde_json::to_value(&initial).ok()?;
+        for (key, old) in [
+            ("stock", 8),
+            ("risk", 10),
+            ("traffic", 10),
+            ("parties", 12),
+            ("patrol_seen", 3),
+            ("replacement_at", 9),
+            ("hub_until", 9),
+        ] {
+            if let Some(a) = data.get_mut(key).and_then(|v| v.as_array_mut()) {
+                if a.len() == old {
+                    let extra = defaults.get(key).and_then(|v| v.as_array());
+                    if let Some(extra) = extra {
+                        a.extend_from_slice(&extra[old..]);
+                    } else {
+                        a.resize(PARTY_COUNT, 0.into());
+                    }
+                }
+            }
+        }
+        let w: Self = serde_json::from_value(data).ok()?;
         if w.version != 1
+            || w.veteran_hops > 12
+            || w.accounts
+                .town
+                .iter()
+                .chain(&w.accounts.convoy)
+                .any(|&c| c > 4096)
+            || w.convoy_targets.iter().any(|&t| !matches!(t, 2 | 5))
             || w.merchant_stock.iter().enumerate().any(|(id, stock)| {
                 stock.as_ref().is_some_and(|s| {
                     !s.valid()
@@ -264,7 +525,7 @@ impl World {
                     || (at != 0
                         && (w.inactive(id)
                             || w.parties[id].road >= ROADS.len()
-                            || w.parties[id].progress != ROADS[w.parties[id].road].2))
+                            || w.parties[id].progress != w.parties[id].duration()))
             })
             || w.parties
                 .iter()
@@ -273,7 +534,11 @@ impl World {
                 .any(|(id, (p, seed))| {
                     p.role != seed.role
                         || p.road >= ROADS.len()
-                        || p.progress > ROADS[p.road].2
+                        || (id < 12 && p.road >= LEGACY_ROADS)
+                        || (id >= 12 && p.road < LEGACY_ROADS)
+                        || (id < 12 && p.duration != 0)
+                        || (id >= 12 && p.duration != 0 && !(4..=96).contains(&p.duration))
+                        || p.progress > p.duration()
                         || p.cargo > cargo_capacity(id)
                         || (p.role != Role::Caravan && p.cargo != 0)
                         || p.cooldown > 6
@@ -291,7 +556,14 @@ impl World {
     }
 
     pub fn locked(&self, id: usize) -> bool {
-        self.outpost_locked && matches!(id, 1 | 6)
+        (self.outpost_locked && (matches!(id, 1 | 6) || (id == 3 && self.through(id))))
+            || (id >= 12
+                && self.parties.get(id).is_none_or(|p| {
+                    !self.ranger_started[id - 12]
+                        || self.network.costs[p.road] == 0
+                        || !self.network.ranger_forms[0]
+                        || (id == 15 && !self.network.ranger_forms[1])
+                }))
     }
 
     pub fn apply_outpost_stage(&mut self, enabled: bool, stage: Option<u16>) {
@@ -307,7 +579,7 @@ impl World {
     }
     // A lost leader disbands the party; no phantom deliveries or abstract protection.
     pub fn destroy_party(&mut self, id: usize, delay: u64) {
-        if id >= 9 || self.inactive(id) {
+        if !live_slot(id) || self.inactive(id) {
             return;
         }
         self.parties[id].cargo = 0;
@@ -318,13 +590,27 @@ impl World {
         self.replacement_at[id] = self.cursor.saturating_add(delay.clamp(1, 432));
     }
     fn replace_party(&mut self, id: usize) {
-        let seed = Self::new(0).parties[id];
+        let seed = if id >= 12 {
+            let Some(seed) = self.ranger_seed(id) else {
+                return;
+            };
+            seed
+        } else {
+            self.convoy_seed(id)
+                .unwrap_or_else(|| Self::new(0).parties[id])
+        };
+        if let Some(slot) = Self::convoy_slot(id) {
+            self.convoy_targets[slot] = convoy_targets()[slot];
+        }
         let town = seed.endpoints().0;
         let cargo = self.stock[town]
             .saturating_sub(RESERVE)
             .min(cargo_capacity(id));
         self.stock[town] -= cargo;
         self.parties[id] = Party { cargo, ..seed };
+        if id == 15 {
+            self.veteran_hops = 0;
+        }
         self.replacement_at[id] = 0;
         if id < 6 {
             self.visited[id] = false;
@@ -337,10 +623,11 @@ impl World {
     }
 
     pub fn can_stop(&self, id: usize) -> bool {
-        !self.locked(id)
+        live_slot(id)
+            && !self.locked(id)
             && !self.inactive(id)
             && self.visited.iter().chain(&self.patrol_seen).nth(id) == Some(&false)
-            && self.parties[id].progress < ROADS[self.parties[id].road].2
+            && self.parties[id].progress < self.parties[id].duration()
     }
 
     pub fn begin_stop(&mut self, id: usize) -> bool {
@@ -365,7 +652,10 @@ impl World {
     }
 
     pub fn advance_with_stop(&mut self, target: u64, stop: Option<usize>) -> u64 {
-        self.advance_with_held(target, stop.filter(|&id| id < 9).map_or(0, |id| 1 << id))
+        self.advance_with_held(
+            target,
+            stop.filter(|&id| live_slot(id)).map_or(0, |id| 1 << id),
+        )
     }
 
     /// Real parties own their movement and combat; hold all their strategic slots.
@@ -381,8 +671,23 @@ impl World {
     fn step(&mut self, held: u16) {
         if self.cursor.is_multiple_of(6) {
             // Net hourly production at suppliers and consumption at customers.
-            for (s, delta) in self.stock.iter_mut().zip([2, -1, 2, -1, -1, 3, -1, -1]) {
+            for (s, delta) in self
+                .stock
+                .iter_mut()
+                .zip([2, -1, 2, -1, -1, 3, -1, -1, 1, 1, 1, 1, 1, 1, 2])
+            {
                 *s = s.saturating_add_signed(delta).min(CAP);
+            }
+            if self.network.corridor.iter().any(|&r| r) {
+                // Local economic income/expenses slowly restore a working
+                // balance, preventing finite initial funds from halting trade.
+                for wallet in &mut self.accounts.town {
+                    if *wallet < 240 {
+                        *wallet += 2;
+                    } else if *wallet > 240 {
+                        *wallet -= 2;
+                    }
+                }
             }
             for score in self.risk.iter_mut().chain(&mut self.traffic) {
                 *score = score.saturating_sub(1);
@@ -400,7 +705,7 @@ impl World {
             }
             let p = &mut self.parties[id];
             p.cooldown = p.cooldown.saturating_sub(1);
-            if p.progress == ROADS[p.road].2 {
+            if p.progress == p.duration() {
                 if self
                     .hub_until
                     .get(id)
@@ -411,20 +716,34 @@ impl World {
                 continue;
             }
             p.progress += 1;
-            if p.progress == ROADS[p.road].2 {
+            if p.progress == p.duration() {
                 self.arrive(id, u8::MAX);
+                if (id >= 12 || self.through(id)) && !cfg!(feature = "debug-proxies") {
+                    self.hub_until[id] =
+                        self.cursor
+                            .saturating_add(if self.through(id) { 6 } else { 3 });
+                }
             }
         }
         self.encounters(held);
     }
 
     fn arrive(&mut self, id: usize, limit: u8) {
+        let amount = self.delivery_amount(id).min(limit);
+        let through = self.through(id);
         let p = &mut self.parties[id];
         let town = p.endpoints().1;
-        let amount = p.cargo.min(CAP - self.stock[town]).min(limit);
         self.stock[town] += amount;
         p.cargo -= amount;
         self.stats.delivered = self.stats.delivered.saturating_add(amount.into());
+        if let Some(slot) = Self::convoy_slot(id) {
+            self.hub_imports[slot] = self.hub_imports[slot].saturating_add(amount.into());
+            if through {
+                let payment = u32::from(amount) * SELL_PRICE;
+                self.accounts.town[town] -= payment;
+                self.accounts.convoy[slot] += payment;
+            }
+        }
         if self.retail.enabled && amount > 0 {
             if let Some(slot) = RETAIL_TOWNS.iter().position(|&t| t == town) {
                 self.retail.due[slot] = (self.retail.due[slot] + amount).min(DROP_LIMIT);
@@ -435,11 +754,11 @@ impl World {
     /// Project observed physical movement into the strategic leg; do not
     /// claim arrival until the leader really reaches the destination.
     pub fn observe_progress(&mut self, id: usize, fraction: f32) {
-        if id >= 9 || self.inactive(id) || !fraction.is_finite() {
+        if !live_slot(id) || self.locked(id) || self.inactive(id) || !fraction.is_finite() {
             return;
         }
         let p = &mut self.parties[id];
-        let total = ROADS[p.road].2;
+        let total = p.duration();
         if p.progress < total {
             p.progress = p
                 .progress
@@ -448,23 +767,23 @@ impl World {
     }
 
     pub fn live_arrival(&mut self, id: usize, transferred: u8, dwell_steps: u64) -> bool {
-        if id >= 9
+        if !live_slot(id)
             || self.inactive(id)
-            || self.parties[id].progress == ROADS[self.parties[id].road].2
+            || self.parties[id].progress == self.parties[id].duration()
         {
             return false;
         }
-        self.parties[id].progress = ROADS[self.parties[id].road].2;
+        self.parties[id].progress = self.parties[id].duration();
         self.arrive(id, transferred);
         self.hub_until[id] = self.cursor.saturating_add(dwell_steps.min(12));
         true
     }
 
     pub fn live_departure(&mut self, id: usize) -> bool {
-        if id >= 9
+        if !live_slot(id)
             || self.inactive(id)
             || self.hub_until[id] > self.cursor
-            || self.parties[id].progress != ROADS[self.parties[id].road].2
+            || self.parties[id].progress != self.parties[id].duration()
         {
             return false;
         }
@@ -478,11 +797,21 @@ impl World {
         if id >= 6 {
             return;
         }
+        let through = self.through(id);
         let p = &mut self.parties[id];
         let amount = amount.min(p.cargo);
         p.cargo -= amount;
         let town = p.endpoints().0;
         self.stock[town] = self.stock[town].saturating_add(amount).min(CAP);
+        if let Some(slot) = Self::convoy_slot(id) {
+            self.hub_exports[slot] = self.hub_exports[slot].saturating_sub(amount.into());
+            if through {
+                let refund = u32::from(amount) * BUY_PRICE;
+                self.accounts.town[town] = self.accounts.town[town].saturating_sub(refund);
+                self.accounts.convoy[slot] =
+                    self.accounts.convoy[slot].saturating_add(refund).min(4096);
+            }
+        }
     }
 
     fn depart(&mut self, id: usize) {
@@ -491,11 +820,25 @@ impl World {
         }
         let p = self.parties[id];
         let town = p.endpoints().1;
-        let available = self.stock[town].saturating_sub(RESERVE);
+        let through = self.through(id);
+        let mut available = self.stock[town].saturating_sub(if through {
+            self.network.reserves[town]
+        } else {
+            RESERVE
+        });
+        if through {
+            let slot = Self::convoy_slot(id).unwrap();
+            available = available
+                .min((self.accounts.convoy[slot] / BUY_PRICE).min(255) as u8)
+                .min(((4096 - self.accounts.town[town]) / BUY_PRICE).min(255) as u8);
+        }
         let mut best = i32::MIN;
         let mut next = p.road;
         for (r, &(a, b, _)) in ROADS.iter().enumerate() {
-            if town != a && town != b {
+            if (id < 12 && r >= LEGACY_ROADS)
+                || (id >= 12 && (r < LEGACY_ROADS || self.network.costs[r] == 0))
+                || (town != a && town != b)
+            {
                 continue;
             }
             let dest = if a == town { b } else { a };
@@ -523,9 +866,18 @@ impl World {
                         -1
                     };
                     demand * i32::from(self.stock[dest]) - 3 * risk - traffic
+                        + if self.network.costs[r] != 0 { 4 } else { 0 }
                 }
-                Role::Patrol => 4 * risk + traffic,
-                Role::Raider => 3 * traffic + risk,
+                Role::Patrol => {
+                    4 * risk
+                        + traffic
+                        + i32::from(self.network.patrol_priority.get(r).copied().unwrap_or(0))
+                }
+                Role::Raider => {
+                    3 * traffic
+                        + risk
+                        + i32::from(self.network.patrol_priority.get(r).copied().unwrap_or(0)) / 2
+                }
             } - 14 * competing
                 - if r == p.road { 7 } else { 0 };
             if score > best {
@@ -533,9 +885,44 @@ impl World {
                 next = r;
             }
         }
-        next = map::contract(id, town).unwrap_or(next);
+        if self.through(id) {
+            let slot = Self::convoy_slot(id).unwrap();
+            if town == self.convoy_targets[slot] {
+                self.convoy_targets[slot] = if town == 2 { 5 } else { 2 };
+            }
+            let mut costs = self.network.costs;
+            for (r, cost) in costs.iter_mut().enumerate() {
+                if !self.network.corridor.get(r).copied().unwrap_or(false) {
+                    *cost = 0;
+                }
+            }
+            // Legacy saves can be off the new corridor. Join using verified
+            // roads first, then resume the common end-to-end corridor.
+            next = map::next_road(town, self.convoy_targets[slot], &costs)
+                .or_else(|| map::next_road(town, self.convoy_targets[slot], &self.network.costs))
+                .unwrap_or_else(|| map::contract(id, town).unwrap_or(next));
+        } else if id < 12 {
+            next = map::contract(id, town).unwrap_or(next);
+        } else if id == 15 {
+            // Return to Camp Golf after three station legs; once returning,
+            // keep that objective until home, even over several links.
+            if town == 14 {
+                self.veteran_hops = 0;
+            } else {
+                self.veteran_hops = self.veteran_hops.saturating_add(1).min(12);
+                if self.veteran_hops >= 3 {
+                    next = map::next_road(town, 14, &self.network.costs).unwrap_or(next);
+                }
+            }
+        }
+        let duration = if id >= 12 {
+            self.ranger_duration(next)
+        } else {
+            0
+        };
         let p = &mut self.parties[id];
         p.road = next;
+        p.duration = duration;
         p.reverse = ROADS[next].1 == town;
         p.progress = 0;
         match p.role {
@@ -544,6 +931,14 @@ impl World {
                 let amount = available.min(cargo_capacity(id) - p.cargo);
                 self.stock[town] -= amount;
                 p.cargo += amount;
+                if let Some(slot) = Self::convoy_slot(id) {
+                    self.hub_exports[slot] = self.hub_exports[slot].saturating_add(amount.into());
+                    if through {
+                        let payment = u32::from(amount) * BUY_PRICE;
+                        self.accounts.convoy[slot] -= payment;
+                        self.accounts.town[town] += payment;
+                    }
+                }
                 self.traffic[next] = (self.traffic[next] + 3).min(10);
             }
             Role::Patrol => {
@@ -554,7 +949,11 @@ impl World {
                         self.stock[town] -= 1;
                     }
                 }
-                let reduction = if self.short.get(id - 6) == Some(&true) {
+                let ranger_short = id >= 12 && self.stock[town] == 0;
+                if id >= 12 && !ranger_short {
+                    self.stock[town] -= 1;
+                }
+                let reduction = if ranger_short || self.short.get(id - 6) == Some(&true) {
                     0
                 } else {
                     2
@@ -581,6 +980,7 @@ impl World {
                 held & (1 << i) == 0
                     && unavailable.get(i).is_none_or(|&n| n == 0)
                     && !(locked && i == 6)
+                    && (i < 12 || self.network.costs[p.road] != 0)
                     && p.role == Role::Patrol
                     && close(p)
                     && self.short.get(i - 6) != Some(&true)
@@ -589,11 +989,12 @@ impl World {
                 *risk = risk.saturating_sub(3);
                 let p = &mut self.parties[id];
                 p.reverse = !p.reverse;
-                p.progress = ROADS[p.road].2 - p.progress;
+                p.progress = p.duration() - p.progress;
             } else if let Some((_, victim)) = self.parties.iter_mut().enumerate().find(|(i, p)| {
                 held & (1 << *i) == 0
                     && unavailable.get(*i).is_none_or(|&n| n == 0)
-                    && !(locked && *i == 1)
+                    && !(locked
+                        && (*i == 1 || (*i == 3 && self.network.corridor.iter().any(|&r| r))))
                     && close(p)
                     && p.cargo > 0
             }) {

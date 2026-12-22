@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "alife-fnv"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "alife-traffic",
  "nvforever-codemod",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "alife-patrols"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "alife-traffic",
  "nvforever-codemod",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "alife-raiders"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "alife-traffic",
  "nvforever-codemod",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "alife-traffic"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nvforever-codemod",
  "serde",

@@ -64,7 +64,7 @@ def mesh(fid, cell, points, neighbor, back, kind, water):
     return rec(b"NAVM", fid, data, 0x40000)
 
 
-def fixture(kind=0, water=False, evidence=False):
+def fixture(kind=0, water=False, evidence=False, ranger=False):
     a, b = m.center(m.HUBS[1]), m.center(m.HUBS[2])
     points = [tuple(x + (y - x) * j / 159 for x, y in zip(a, b)) for j in range(160)]
     marks = (
@@ -73,6 +73,9 @@ def fixture(kind=0, water=False, evidence=False):
         + marker(3, b"Closed", a, 0x800)
     )
     marks += marker(4, b"Primm South", points[33]) + marker(5, b"North", points[90])
+    if ranger:
+        for j, name in enumerate(m.RANGER_HUBS):
+            marks += marker(1000+j,name.encode(),points[10+20*j])
     if evidence:
         def placed(tag,fid,base,flags=0,extra=b""):
             return rec(tag,fid,sub(b"NAME",pack("<I",base))+sub(b"DATA",pack("<6f",*a,8376,0,0,0))+extra,flags)
@@ -105,6 +108,12 @@ def fixture(kind=0, water=False, evidence=False):
         textures += group(b"FACT",0,rec(b"FACT",0xA46E7,sub(b"EDID",b"NCRFactionNV\0")))
         textures += group(b"NPC_",0,rec(b"NPC_",0x901,sub(b"EDID",b"TestNPC\0")+sub(b"SNAM",pack("<IB3x",0xA46E7,0))))
         textures += group(b"DOOR",0,rec(b"DOOR",0x906,sub(b"EDID",b"TestDoor\0")))
+    if ranger:
+        for tag, fid, edid in [
+            (b"NPC_",0x152CBE,b"FixturePatrolRanger"),(b"NPC_",0x179AFC,b"FixtureVeteranRanger"),
+            (b"ARMO",0xCE553,b"ArmorNVNCRRangerPatrol"),(b"ARMO",0x129254,b"ArmorNVNCRRangerCombat"),
+            (b"ARMO",0x145EC5,b"HelmetNVNCRRanger")]:
+            textures += group(tag,0,rec(tag,fid,sub(b"EDID",edid+b"\0")))
     return rec(b"TES4", 0, b"") + textures + group(b"WRLD", 0, wrld)
 
 
@@ -128,6 +137,16 @@ class Graph(unittest.TestCase):
         self.assertEqual(data[:6], b"ALR1\0\0")
         self.assertEqual(unpack_from("<H", data, 6)[0], len(g["lanes"][1]))
         self.assertEqual(unpack_from("<fff", data, 8), (-55296, -55296, 8376))
+
+    def test_ranger_network_and_base_catalog(self):
+        g=self.graph(fixture(ranger=True))
+        self.assertEqual(g["stats"]["ranger_anchors"],7)
+        self.assertGreater(g["stats"]["ranger_lanes"],0)
+        self.assertIn(b"ARGR\x01",m.payload(g))
+        self.assertEqual(m.catalog_forms({0x152CBE:(b"NPC_","fixture"),0x179AFC:(b"NPC_","fixture")})[17]["id"],0x152CBE)
+        self.assertNotIn(17,m.catalog_forms({0x152CBE:(b"WEAP","fixture")}))
+        closed=self.graph(fixture())
+        self.assertFalse(closed["ranger"]["lanes"])
 
     def test_atlas(self):
         a = self.graph(fixture())["atlas"]
@@ -314,7 +333,7 @@ class Graph(unittest.TestCase):
             with zipfile.ZipFile(src, "w") as out:
                 for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
                     root = "NVForever/CodeMods/" + name + "/"
-                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.13.0"')
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.14.0"')
                     out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
             with zipfile.ZipFile(src, "a") as out:
                 out.writestr("NVForever/CodeMods/alife-fnv/config.toml", "[debug_markers]\ntype=\"bool\"\ndefault=false")

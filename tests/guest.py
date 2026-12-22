@@ -205,6 +205,49 @@ if split:
         result = workers[PATROLS]("on-interop-call", caller, "traffic_v1", body)
         assert result.code == reason
 
+# Synthetic local bake with explicit Camp Golf and station geometry.
+if "--rangers" in sys.argv:
+    import math
+    from pathlib import Path
+    ctx=record(calling_ref=None,self_ref=None,unit="console")
+    def cmd(n,arg=None):
+        return invoke("call-function",n,[] if arg is None else [Variant("int",arg)],ctx).payload
+    def tick(n=1):
+        for _ in range(n): event("tick",0.5)
+    event("new-game"); tick()
+    assert "16/16 virtual parties" in cmd(7),cmd(7)
+    assert "Patrols 7 virtual" in cmd(19),cmd(19)
+    assert "NCR Veteran Ranger patrol" in cmd(8,15) and "Camp Golf" in cmd(8,15)
+    assert "size 4" in cmd(8,15)
+    saved_world=json.loads(saved["mojave"])
+    p=saved_world["parties"][15]
+    line=json.loads(Path("mojave.json").read_text())["ranger"]["lanes"][str(p["road"])]
+    if p["reverse"]: line.reverse()
+    start=line[0]
+    goal=next(pt for pt in line if math.dist(pt,start)>3000)
+    road.player=record(x=goal[0],y=goal[1],z=goal[2])
+    road.terrain=8370.
+    road.buffered=102
+    road.range=3000.
+    road.actual_poses=True
+    assert "queued" in cmd(21,15),cmd(7)
+    road.mojave=True
+    tick(8)
+    assert len(road.actors)==4,cmd(7)
+    clones=[getattr(road.bases[base],"clone-from") for base in road.actors.values()]
+    assert clones.count(0x179AFC)==1 and clones.count(0x152CBE)==3,clones
+    assert all(road.kits[a].get(0x129254 if getattr(road.bases[base],"clone-from")==0x179AFC else 0xCE553)==1
+        for a,base in road.actors.items())
+    leader=next(a for a,base in road.actors.items() if getattr(road.bases[base],"clone-from")==0x179AFC)
+    event("death",record(actor=leader,killer=20)); tick()
+    assert "replacement due" in cmd(8,15),cmd(8,15)
+    event("before-save"); event("game-loaded")
+    road.mojave=False; tick()
+    assert "replacement due" in cmd(8,15)
+    assert not road.actors and not agents
+    print(f"Ranger station projection, 1+3 clone/equipment, replacement and reload passed. Peak shared fuel = {max(fuel):,}")
+    sys.exit(0)
+
 # Production integration tests with separate merchant inventories and observed
 # actor poses. This exercises the actual component exports, not a scripted
 # recreation of A-Life's algorithms.

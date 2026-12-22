@@ -52,7 +52,14 @@ impl Survey {
                 let _ = nvforever_codemod::ui::show_message(note);
             }
         }
-        for (i, path) in self.paths.iter_mut().enumerate() {
+        let extra = crate::routes::ranger_trails(lanes);
+        if let Some(extra) = extra {
+            for (i, trail) in extra.into_iter().enumerate().skip(map::LEGACY_ROADS) {
+                self.baked[i] = trail.is_some();
+                self.paths[i] = trail;
+            }
+        }
+        for (i, path) in self.paths.iter_mut().enumerate().take(map::LEGACY_ROADS) {
             if let Some(bytes) = storage::get(&key(i)) {
                 *path = Trail::decode(i, &bytes);
                 if path.is_none() {
@@ -66,6 +73,66 @@ impl Survey {
         }
     }
 
+    pub fn configure(&self, w: &mut World) {
+        let mut costs = [0; ROADS.len()];
+        let mut priority = [0; ROADS.len()];
+        let mut hub_cut = [0u32; TOWNS.len()];
+        let mut hub_hostile = [0u32; TOWNS.len()];
+        let mut hub_merchants = [0u32; map::LEGACY_TOWNS];
+        let mut hub_doors = [0u32; map::LEGACY_TOWNS];
+        if let Some(atlas) = atlas() {
+            for (n, row) in atlas.nodes.iter().zip(&atlas.logistics) {
+                if let Some(h) = n.hub {
+                    let i = h as usize;
+                    hub_cut[i] += u32::from(row.cut || row.bridge_end);
+                    hub_hostile[i] += u32::from(row.evidence[1]);
+                    if n.hub_distance <= 30000 {
+                        hub_merchants[i] += u32::from(row.evidence[2]);
+                        hub_doors[i] += u32::from(row.evidence[3]);
+                    }
+                }
+                if let Some(i) = TOWNS
+                    .iter()
+                    .enumerate()
+                    .skip(map::LEGACY_TOWNS)
+                    .find_map(|(i, t)| n.name.eq_ignore_ascii_case(t.0).then_some(i))
+                {
+                    hub_cut[i] += u32::from(row.cut || row.bridge_end);
+                    hub_hostile[i] += u32::from(row.evidence[1]);
+                }
+            }
+        }
+        for (r, (a, b, _)) in ROADS.iter().copied().enumerate() {
+            let Some(line) = &self.paths[r] else { continue };
+            let mut cost = (line.length() / 512.).ceil() as u32;
+            let cut = (hub_cut[a] + hub_cut[b]).min(10);
+            let hostile = (hub_hostile[a] + hub_hostile[b]).min(10);
+            priority[r] = (cut + hostile).min(12) as u8;
+            if r < map::LEGACY_ROADS {
+                let merchants = (hub_merchants[a] + hub_merchants[b]).min(10);
+                if let Some(p) = atlas().and_then(|a| a.profiles[r]) {
+                    cost = cost
+                        .saturating_add(u32::from(100 - p.painted_percent) / 5)
+                        .saturating_add(u32::from(p.grade_permille) / 100);
+                }
+                cost = cost
+                    .saturating_add(cut + hostile * 2)
+                    .saturating_sub(merchants);
+            }
+            costs[r] = cost.max(1);
+        }
+        let ranger_forms = [17, 18].map(|slot| {
+            crate::routes::baked_form(bake(), slot)
+                .and_then(|id| nvforever_codemod::forms::resolve("FalloutNV.esm", id).ok())
+                .is_some_and(|id| {
+                    nvforever_codemod::forms::form_type(id).is_ok_and(|t| t == "NPC_")
+                })
+        });
+        w.configure_network(costs, ranger_forms, priority);
+        w.configure_reserves(std::array::from_fn(|i| {
+            20 + (hub_merchants[i] / 2 + hub_doors[i] / 4).min(4) as u8
+        }));
+    }
     pub fn is_baked(&self, road: usize) -> bool {
         self.baked[road]
     }
@@ -84,7 +151,7 @@ impl Survey {
 
     pub fn projection(&self, p: Party, fraction: f32) -> Option<(Point, Point, f32)> {
         let path = self.get(p)?;
-        let t = ((p.progress as f32 + fraction) / f32::from(ROADS[p.road].2)).clamp(0., 1.);
+        let t = ((p.progress as f32 + fraction) / f32::from(p.duration())).clamp(0., 1.);
         let dir = if p.reverse { -1. } else { 1. };
         let d = path.length() * if p.reverse { 1. - t } else { t };
         Some((path.at(d), path.at(d + dir * 240.), path.length()))
@@ -117,7 +184,7 @@ impl Survey {
 
     pub fn report(&self, i: usize) -> String {
         let Some(&(a, b, _)) = ROADS.get(i) else {
-            return "Use ALife_Road 0 through 9".into();
+            return "Use ALife_Road 0 through 20".into();
         };
         let mode = self.paths[i]
             .as_ref()
@@ -128,7 +195,13 @@ impl Survey {
                     t.length()
                 )
             })
-            .unwrap_or_else(|| "automatic".into());
+            .unwrap_or_else(|| {
+                if i >= map::LEGACY_ROADS {
+                    "unavailable (bake required)".into()
+                } else {
+                    "automatic".into()
+                }
+            });
         let state = self
             .recording
             .as_ref()
@@ -136,7 +209,7 @@ impl Survey {
             .unwrap_or_else(|| self.note.clone());
         let profile = if self.baked[i] {
             atlas()
-                .and_then(|a| a.profiles[i])
+                .and_then(|a| a.profiles.get(i).copied().flatten())
                 .map_or(String::new(), |p| {
                     format!(
                         " | mapped climb {} / descent {} | max grade {:.1}% | road paint {}%",
@@ -189,6 +262,9 @@ impl Survey {
             return self.report(i);
         }
         let i = n as usize;
+        if i >= map::LEGACY_ROADS {
+            return "Only roads 0-9 can be surveyed; Ranger links are baked.".into();
+        }
         let Some(&(a, b, _)) = ROADS.get(i) else {
             return "Use 0-9 to start, -1 to finish, -2 to cancel".into();
         };

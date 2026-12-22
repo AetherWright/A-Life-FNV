@@ -1,6 +1,6 @@
 use alife_fnv::{
     cargo_capacity,
-    map::{center, ROADS, TOWNS},
+    map::{center, LEGACY_ROADS, LEGACY_TOWNS, ROADS},
     party_size, Role, World, MAX_STEPS, STEPS_PER_DAY,
 };
 
@@ -111,13 +111,13 @@ fn broken_snapshots_fail_closed() {
 #[test]
 fn year_long_soak_has_bounded_state_and_serves_every_town() {
     let mut w = World::new(0);
-    let mut served = [false; TOWNS.len()];
-    let mut visited = [false; ROADS.len()];
+    let mut served = [false; LEGACY_TOWNS];
+    let mut visited = [false; LEGACY_ROADS];
     for t in 1..=365 * STEPS_PER_DAY {
         let delivered = w.stats().delivered;
         let before = w.clone();
         w.advance(t);
-        for (p, prev) in w.parties().iter().zip(before.parties()) {
+        for (p, prev) in w.parties()[..12].iter().zip(&before.parties()[..12]) {
             let (a, b) = p.endpoints();
             let index = ROADS
                 .iter()
@@ -135,7 +135,7 @@ fn year_long_soak_has_bounded_state_and_serves_every_town() {
         }
         if t % STEPS_PER_DAY == 0 {
             let bytes = w.snapshot();
-            assert!(bytes.len() < 2048);
+            assert!(bytes.len() < 4096);
             assert_eq!(World::restore(&bytes).as_ref(), Some(&w));
         }
     }
@@ -200,9 +200,9 @@ fn ncr_shipments_feed_patrols_at_departure() {
 fn patrols_are_held_once_and_contracts_rejoin_without_teleporting() {
     use alife_fnv::map::contract;
     for (id, lane) in [(1, 1), (3, 5), (6, 1), (7, 5), (8, 4)] {
-        for mut town in 0..TOWNS.len() {
+        for mut town in 0..LEGACY_TOWNS {
             let mut joined = false;
-            for _ in 0..TOWNS.len() {
+            for _ in 0..LEGACY_TOWNS {
                 let road = contract(id, town).unwrap();
                 let (a, b, _) = ROADS[road];
                 assert!(town == a || town == b);
@@ -366,4 +366,113 @@ fn ncr_issue_is_restricted_to_supply_slots_and_persists_zero_counts() {
     );
     w.destroy_party(1, 1);
     assert!(w.merchant_stock(1).is_none());
+}
+
+#[test]
+fn legacy_real_array_sizes_migrate_without_reseeding_original_slots() {
+    let mut w = World::new(777);
+    w.advance(789);
+    let actual = w.parties()[..12].to_vec();
+    let mut old = serde_json::to_value(&w).unwrap();
+    for (key, n) in [
+        ("stock", 8),
+        ("risk", 10),
+        ("traffic", 10),
+        ("parties", 12),
+        ("patrol_seen", 3),
+    ] {
+        old[key].as_array_mut().unwrap().truncate(n);
+    }
+    for key in [
+        "accounts",
+        "convoy_targets",
+        "ranger_started",
+        "veteran_hops",
+        "hub_exports",
+        "hub_imports",
+    ] {
+        old.as_object_mut().unwrap().remove(key);
+    }
+    old["hub_until"] = serde_json::to_value([0; 9]).unwrap();
+    old["replacement_at"] = serde_json::to_value([0; 9]).unwrap();
+    let restored = World::restore(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(&restored.parties()[..12], actual);
+    assert_eq!(restored.roster_count(), 12);
+}
+
+#[test]
+#[cfg(not(feature = "debug-proxies"))]
+fn common_corridor_and_station_network_survive_save_and_replacement() {
+    let mut w = World::new(0);
+    let mut costs = [0; ROADS.len()];
+    for i in [1, 0, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] {
+        costs[i] = 100;
+    }
+    w.configure_network(costs, [true, true], [0; ROADS.len()]);
+    w.seed_convoy_corridor();
+    assert_eq!(w.roster_count(), 16);
+    assert_eq!(w.parties()[1].endpoints(), (2, 1));
+    assert_eq!(w.parties()[3].endpoints(), (5, 0));
+    assert_eq!(w.parties()[15].endpoints().0, 14);
+    assert_eq!(party_size(15), 4);
+    let mut terminals = [[false; 2]; 2];
+    let mut ranger_visited = [false; 7];
+    for t in 1..=5 * STEPS_PER_DAY {
+        w.advance(t);
+        for (slot, id) in [1, 3].into_iter().enumerate() {
+            let (a, b) = w.parties()[id].endpoints();
+            assert!([(2, 1), (1, 2), (1, 0), (0, 1), (0, 5), (5, 0)].contains(&(a, b)));
+            terminals[slot][0] |= a == 2;
+            terminals[slot][1] |= a == 5;
+        }
+        for p in &w.parties()[12..] {
+            ranger_visited[p.endpoints().0 - 8] = true;
+            assert!(p.duration() >= 4);
+        }
+        if t == 200 {
+            let mut migrated = World::restore(&w.snapshot()).unwrap();
+            migrated.configure_network(costs, [true, true], [0; ROADS.len()]);
+            assert_eq!(migrated, w);
+        }
+    }
+    assert!(terminals.into_iter().flatten().all(|v| v));
+    assert!(ranger_visited.iter().filter(|&&v| v).count() >= 5);
+    w.destroy_party(15, 6);
+    let at = w.cursor();
+    w.advance(at + 6);
+    assert_eq!(w.parties()[15].endpoints().0, 14);
+    let mut absent = World::restore(&w.snapshot()).unwrap();
+    assert_eq!(absent.roster_count(), 12);
+    absent.configure_network(costs, [true, false], [0; ROADS.len()]);
+    assert_eq!(absent.roster_count(), 15);
+    assert!(!absent.can_stop(15));
+}
+
+#[test]
+#[cfg(not(feature = "debug-proxies"))]
+fn convoy_hub_sale_and_buy_conserve_accounts_and_real_transfers() {
+    let mut w = World::new(0);
+    let mut costs = [0; ROADS.len()];
+    for r in [0, 1, 9] {
+        costs[r] = 100;
+    }
+    w.configure_network(costs, [false, false], [0; ROADS.len()]);
+    w.seed_convoy_corridor();
+    assert_eq!(w.delivery_amount(1), 6);
+    let before = serde_json::to_value(&w).unwrap();
+    assert!(w.begin_stop(1));
+    assert!(w.live_arrival(1, 2, 0));
+    let arrived = serde_json::to_value(&w).unwrap();
+    assert_eq!(
+        arrived["accounts"]["convoy"][0].as_u64().unwrap(),
+        before["accounts"]["convoy"][0].as_u64().unwrap() + 16
+    );
+    assert_eq!(
+        arrived["accounts"]["town"][1].as_u64().unwrap() + 16,
+        before["accounts"]["town"][1].as_u64().unwrap()
+    );
+    assert_eq!(w.parties()[1].cargo(), 4);
+    assert!(!w.live_arrival(1, 2, 0));
+    assert!(w.live_departure(1));
+    assert_eq!(w.parties()[1].endpoints(), (1, 0));
 }

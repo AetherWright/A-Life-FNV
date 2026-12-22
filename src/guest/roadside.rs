@@ -133,6 +133,27 @@ fn define(owned: &mut Resources, formation: Formation, id: usize) -> Result<Temp
                 )
             }
         }
+        Formation::PatrolRanger | Formation::VeteranRanger => {
+            let f = baked_id(4, "FACT").or_else(|_| named("NCRFactionNV", "FACT"))?;
+            let ranger = baked_id(17, "NPC_")?;
+            let veteran = formation == Formation::VeteranRanger;
+            (
+                f,
+                if veteran {
+                    baked_id(18, "NPC_")?
+                } else {
+                    ranger
+                },
+                ranger,
+                if veteran { "veteran" } else { "ranger" },
+                if veteran {
+                    "NCR Veteran Ranger"
+                } else {
+                    "NCR Patrol Ranger"
+                },
+                "NCR Patrol Ranger",
+            )
+        }
         Formation::LegionPatrol => {
             let soldier = baked_id(7, "NPC_").or_else(|_| named("LvlLegionRaiderMelee", "NPC_"))?;
             (
@@ -157,7 +178,13 @@ fn define(owned: &mut Resources, formation: Formation, id: usize) -> Result<Temp
             clone_from: Some(base),
             race: None,
             female: false,
-            level: 10,
+            level: if name == "NCR Veteran Ranger" {
+                20
+            } else if name == "NCR Patrol Ranger" {
+                15
+            } else {
+                10
+            },
             health: None,
             inventory: vec![],
             factions: vec![NpcFactionRank { faction, rank: 0 }],
@@ -854,6 +881,7 @@ impl Stop {
         // Attempt a kit once per actor; never refill after combat or looting.
         if !cfg!(feature = "debug-proxies") && !Formation::of(self.id).merchant() {
             let ncr = Formation::of(self.id) == Formation::NcrPatrol;
+            let leader_alias = self.trader.alias;
             for member in [&mut self.trader, &mut self.guard]
                 .into_iter()
                 .chain(&mut self.extras)
@@ -866,6 +894,9 @@ impl Stop {
                         }
                         if ncr {
                             quartermaster::ensure_escort_kit(id);
+                        } else if self.id >= 12 {
+                            let veteran = self.id == 15 && leader_alias == member.alias;
+                            quartermaster::ensure_ranger_kit(id, veteran);
                         }
                     }
                 }
@@ -1115,7 +1146,7 @@ impl Stop {
             if self.natural {
                 let (_, to) = w.parties[self.id].endpoints();
                 let transferred = if Formation::of(self.id).merchant() {
-                    let want = w.parties[self.id].cargo.min(CAP - w.stock[to]);
+                    let want = w.delivery_amount(self.id);
                     self.supplies.offload(want)
                 } else {
                     0
@@ -1210,7 +1241,7 @@ struct Lane {
     templates: std::collections::BTreeMap<Formation, Templates>,
     passing: bool,
     distant: bool,
-    hidden: [bool; 9],
+    hidden: [bool; map::PARTY_COUNT],
     forms: Resources,
     stop: Option<Stop>,
     request: Option<(usize, u8)>,
@@ -1306,14 +1337,14 @@ impl Lane {
         if self.stop.is_some() || self.request.is_some() {
             return self.status();
         }
-        if id < 9 && (passing || id < 6) && !w.can_stop(id) {
+        if map::live_slot(id) && (passing || id < 6) && !w.can_stop(id) {
             return format!("Party {id} already stopped or arrived. Wait for the next leg.");
         }
         if !w.can_stop(id) || (!passing && id >= 6) {
-            return "Choose an unused caravan (0-5) or use ALife_Pass for patrols (6-8).".into();
+            return "Choose an unused caravan (0-5) or use ALife_Approach for patrols (6-8, 12-15).".into();
         }
         self.passing = passing;
-        self.distant = distant;
+        self.distant = distant || id >= 12;
         self.cooldown = 0;
         self.request = Some((id, 0));
         self.status()
@@ -1638,7 +1669,7 @@ impl Lane {
                 .ok_or_else(|| format!("Party {id} has no agent. Check ALife_Modules"))?;
             if n == 0 {
                 // Stage only this party; the next poll verifies its position and world.
-                let pos = if self.distant {
+                let pos = if self.distant || id >= 12 {
                     navigation::distant(here, cell, w.parties[id], survey.get(w.parties[id]))
                         .ok_or("No loaded distant approach. Try mid-road.")?
                 } else if self.passing {
@@ -1875,7 +1906,7 @@ impl Lane {
 /// Every lane owns its own dynamic forms, aliases, dialogue nodes and AI layer.
 /// The debug-proxies feature keeps the original one-lane behavior for regression tests.
 pub(super) struct Roadside {
-    lanes: [Lane; 9],
+    lanes: [Lane; map::PARTY_COUNT],
     last_attempt: Option<usize>,
     global_cooldown: u8,
     note: String,
@@ -1917,10 +1948,10 @@ impl Roadside {
         self.busy_count() != 0
     }
     pub fn held(&self, id: usize) -> bool {
-        id < 9 && self.lanes[Self::index(id)].held(id)
+        map::live_slot(id) && self.lanes[Self::index(id)].held(id)
     }
     pub fn suppress(&mut self, id: usize, pos: [f32; 2], can_stop: bool) -> bool {
-        id < 9 && self.lanes[Self::index(id)].suppress(id, pos, can_stop)
+        map::live_slot(id) && self.lanes[Self::index(id)].suppress(id, pos, can_stop)
     }
     pub fn status(&self) -> String {
         if self.busy() {
@@ -1942,8 +1973,8 @@ impl Roadside {
         if cfg!(feature = "debug-proxies") {
             return self.lanes[0].meet(id, w, passing, distant);
         }
-        if id >= 9 {
-            return "Use ALife_Pass 0 through 8".into();
+        if !map::live_slot(id) {
+            return "Use ALife_Pass 0-8 or 12-15".into();
         }
         let i = Self::index(id);
         if self.lanes[i].busy() || self.busy_count() >= settings::get().limit {
@@ -2152,7 +2183,7 @@ impl Roadside {
         let mut candidates: Vec<_> = agents
             .iter()
             .filter(|a| {
-                a.id < 9
+                map::live_slot(a.id)
                     && a.online
                     && !self.lanes[a.id].busy()
                     && self.lanes[a.id].cooldown == 0

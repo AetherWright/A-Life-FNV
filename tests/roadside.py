@@ -68,7 +68,7 @@ class Road:
         self.item_names = {0x151A3:"Purified water",0x15169:"Stimpak",305:"9mm round",306:"5.56mm round",701:"Scrap metal",702:"Quest medicine",703:"Worn rifle",704:"Equipped ammo"}
         self.item_values = {305:4,306:8,701:10,702:20,703:100,704:2}
         self.item_types = {701:"MISC",703:"WEAP",704:"AMMO",0x4240:"AMMO",0x140A9F:"AMMO",
-                           0xEE692:"ARMO",0xEE68F:"ARMO",0xE9C3B:"WEAP"}
+                           0xEE692:"ARMO",0xEE68F:"ARMO",0xE9C3B:"WEAP",0xCE553:"ARMO",0x129254:"ARMO",0x145EC5:"ARMO"}
         self.item_names.update({0x4240:"5.56mm round",0x140A9F:"5.56mm AP",
                                 0x13D531:"Caravan lunch",0x140A68:"Weapon repair kit",
                                 0xEE692:"NCR trooper armor",0xEE68F:"NCR trooper helmet",0xE9C3B:"Service rifle"})
@@ -294,7 +294,7 @@ class Road:
             "resolve": lambda plugin, local: local,
             "by-editor-id": self.named.get,
             "editor-id": lambda i: "WastelandRoadStraightLongB" if i == 0xBCDE else self.edids.get(i),
-            "form-type": lambda f: ("NPC_" if f in (0x15C4DA, 0xED4D1,303,304) or f in self.vendors.values()
+            "form-type": lambda f: ("NPC_" if f in (0x15C4DA, 0xED4D1,303,304,0x152CBE,0x179AFC) or f in self.vendors.values()
                                     else "CELL" if f in (self.vendor_cell,self.indexed)
                                     else "CONT" if f==500
                                     else "FACT" if f in (301,302)

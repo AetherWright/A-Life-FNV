@@ -368,7 +368,7 @@ pub(super) fn passage(
     let saved = recorded.and_then(|line| window(line, p.reverse, here, anchor, staged));
     let (source, path) = if let Some(points) = saved {
         ("recorded", Some(points))
-    } else if recorded.is_some() && !staged {
+    } else if recorded.is_some() && (!staged || p.road >= map::LEGACY_ROADS) {
         return Err("Waiting for recorded road".into());
     } else {
         (

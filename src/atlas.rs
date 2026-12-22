@@ -1,6 +1,6 @@
 //! Compact, bounded offline facts. Dynamic hostility, supply, and quest state
 //! remain in the world simulation; a marker icon is not proof of ownership.
-use crate::map::{ROADS, TOWNS};
+use crate::map::{LEGACY_ROADS, LEGACY_TOWNS, TOWNS};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
@@ -45,14 +45,14 @@ pub struct Logistics {
     // Nearby explicitly factioned exterior actors, known merchant bases,
     // linked doors. These are static evidence, not current ownership.
     pub evidence: [u16; 4],
-    pub hubs: [Option<HubRoute>; TOWNS.len()],
+    pub hubs: [Option<HubRoute>; LEGACY_TOWNS],
 }
 #[derive(Default, Debug)]
 pub struct Atlas {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub items: Vec<(u32, ItemKind)>,
-    pub profiles: [Option<Profile>; ROADS.len()],
+    pub profiles: [Option<Profile>; LEGACY_ROADS],
     pub logistics: Vec<Logistics>,
 }
 struct Reader<'a>(&'a [u8]);
@@ -102,7 +102,7 @@ impl Atlas {
             r.u16()? as usize,
             r.u8()? as usize,
         );
-        if n > 512 || e > 4096 || i > 8192 || p > ROADS.len() {
+        if n > 512 || e > 4096 || i > 8192 || p > LEGACY_ROADS {
             return None;
         }
         let mut out = Self::default();
@@ -115,7 +115,7 @@ impl Atlas {
                 || !valid_id(id)
                 || !valid_id(cell)
                 || position.iter().any(|v| !v.is_finite() || v.abs() > 500000.)
-                || (hub != 255 && hub as usize >= TOWNS.len())
+                || (hub != 255 && hub as usize >= LEGACY_TOWNS)
                 || (hub == 255 && distance != 0)
             {
                 return None;
@@ -164,7 +164,7 @@ impl Atlas {
                 grade_permille: r.u16()?,
                 painted_percent: r.u8()?,
             };
-            if index >= ROADS.len()
+            if index >= LEGACY_ROADS
                 || out.profiles[index].is_some()
                 || profile.length == 0
                 || profile.painted_percent > 100
@@ -181,7 +181,7 @@ impl Atlas {
                     return None;
                 }
                 let evidence = [r.u16()?, r.u16()?, r.u16()?, r.u16()?];
-                let mut hubs = [None; TOWNS.len()];
+                let mut hubs = [None; LEGACY_TOWNS];
                 for route in &mut hubs {
                     let (next, distance) = (r.u16()?, r.u32()?);
                     if next == u16::MAX {
@@ -214,7 +214,7 @@ impl Atlas {
                 links[a].push((b, e.length));
                 links[b].push((a, e.length));
             }
-            let mut roots = [None; TOWNS.len()];
+            let mut roots = [None; LEGACY_TOWNS];
             // Each step must be an actual graph edge with a strictly
             // decreasing distance. Reject an invented or cyclic jump.
             for (i, row) in out.logistics.iter().enumerate() {

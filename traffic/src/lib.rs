@@ -93,7 +93,7 @@ pub const RPC: &str = "traffic_v1";
 pub fn owner(id: usize) -> Option<&'static str> {
     match id {
         0..=5 => Some(CORE),
-        6..=8 => Some(PATROLS),
+        6..=8 | 12..=15 => Some(PATROLS),
         9..=11 => Some(RAIDERS),
         _ => None,
     }

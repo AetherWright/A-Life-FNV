@@ -31,6 +31,10 @@ HUBS = [
     ("Jacobstown", -27, 22),
 ]
 LANES = [(0, 1), (1, 2), (2, 3), (1, 3), (3, 4), (4, 5), (5, 6), (5, 7), (7, 0), (0, 5)]
+RANGER_HUBS = [f"Ranger Station {name}" for name in ("Alpha","Bravo","Charlie","Delta","Echo","Foxtrot")] + ["Camp Golf"]
+# Fixed IDs are save ABI; share with src/map.rs. Edges are activated only
+# after a successful NAVM route, never by straight-line proximity.
+RANGER_LANES = [(0,1),(1,2),(2,3),(3,4),(4,5),(5,0),(6,0),(6,1),(6,3),(6,4),(6,5)]
 ICONS = "unknown city settlement encampment landmark cave factory monument military office town_ruins urban_ruins sewer metro vault".split()
 ROAD = re.compile(r"asphalt|highway|pavement|(?:dirt|wasteland)?road(?!side)", re.I)
 MAX_RECORD = 64 << 20
@@ -56,6 +60,11 @@ FORM_ROLES = (
     ("ncr_trooper_armor", b"ARMO", ("armornvncrtrooper",), 0xEE692),
     ("ncr_trooper_helmet", b"ARMO", ("helmetnvncrtrooper",), 0xEE68F),
     ("service_rifle", b"WEAP", ("weapnvservicerifle",), 0xE9C3B),
+    ("patrol_ranger", b"NPC_", ("lvlncrrangerpatrol","lvlncrranger"), 0x152CBE),
+    ("veteran_ranger", b"NPC_", ("lvlncrrangerveteran","lvlncrveteranranger"), 0x179AFC),
+    ("patrol_armor", b"ARMO", ("armornvncrrangerpatrol",), 0xCE553),
+    ("veteran_armor", b"ARMO", ("armornvncrrangercombat",), 0x129254),
+    ("veteran_helmet", b"ARMO", ("helmetnvncrranger",), 0x145EC5),
 )
 ITEM_TAGS = {b'ALCH': 1, b'AMMO': 2, b'MISC': 3}
 FORM_TAGS = {r[1] for r in FORM_ROLES} | set(ITEM_TAGS) | {b"DOOR"}
@@ -615,6 +624,7 @@ def bake(path, road_first=False):
             lanes[i] = points
         else:
             missing[i] = attempts[i][0]["error"]
+    ranger = bake_rangers(net, marks, snaps, road_first)
     # Keep only exterior grids with NAVM. Skip ambiguous coordinates.
     index = {}
     for cell in {parts[0] for parts in meshes.values()}:
@@ -643,7 +653,9 @@ def bake(path, road_first=False):
                  hub_routes=sum(hop != 65535 for r in rows for hop,_ in r["hub_routes"]),
                  ncr_placements=sum(len(r["evidence"]["ncr"]) for r in rows),
                  legion_placements=sum(len(r["evidence"]["legion"]) for r in rows),
-                 linked_doors=sum(len(r["evidence"]["doors"]) for r in rows))
+                 linked_doors=sum(len(r["evidence"]["doors"]) for r in rows),
+                 ranger_anchors=sum(a is not None for a in ranger["anchors"]),
+                 ranger_lanes=len(ranger["lanes"]))
     return dict(
         version=2,
         grids=grids,
@@ -657,7 +669,46 @@ def bake(path, road_first=False):
         missing=missing,
         attempts=attempts,
         atlas=baked_atlas,
+        ranger=ranger,
     )
+
+
+def bake_rangers(net, marks, snaps, road_first):
+    anchors, keys = [], []
+    for name in RANGER_HUBS:
+        matches = [fid for fid in snaps if marks[fid]["name"].casefold() == name.casefold()]
+        if len(matches) != 1:
+            anchors.append(None)
+            keys.append(None)
+            continue
+        fid = matches[0]
+        key = snaps[fid]
+        keys.append(key)
+        anchors.append(dict(id=fid, xyz=net.points[key]))
+    lanes, missing = {}, {}
+    for i, (a,b) in enumerate(RANGER_LANES,10):
+        if None in (keys[a],keys[b]):
+            missing[i] = "missing named station marker"
+            continue
+        limit = max(3000, 3.9 * dist(anchors[a]["xyz"],anchors[b]["xyz"]))
+        points, attempts = route(net,keys[a],keys[b],limit,road_first)
+        if points:
+            lanes[i] = points
+        else:
+            missing[i] = attempts[-1]["error"]
+    return dict(anchors=anchors,lanes=lanes,missing=missing)
+
+
+def ranger_payload(r):
+    body = bytearray(b"ARGR\x01")
+    for a in r["anchors"]:
+        body.extend(pack("<Ifff",a["id"],*a["xyz"]) if a else bytes(16))
+    for i in range(10,10+len(RANGER_LANES)):
+        lane = r["lanes"].get(i,[])
+        body.extend(pack("<H",len(lane)))
+        for p in lane:
+            body.extend(pack("<fff",*p))
+    return body
 
 
 def path_profile(points):
@@ -858,10 +909,11 @@ def payload(graph):
         + pack("<I", len(grids))
         + b"".join(pack("<hhI", *row) for row in grids)
         + binary(graph["lanes"]) + trailer + (atlas_payload(graph["atlas"]) if "atlas" in graph else b"")
+        + (ranger_payload(graph["ranger"]) if "ranger" in graph and "atlas" in graph else b"")
     )
 
 
-CAPACITY = 184344 + 8 + 8192 * 8 + 128 + 163840
+CAPACITY = 184344 + 8 + 8192 * 8 + 128 + 163840 + 204800
 SLOT = b"ALIFE-ROADS-V2!!" + bytes([254]) * (4 + CAPACITY)
 
 
@@ -886,8 +938,8 @@ def personalize(template, dest, lanes):
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.13.0":
-            raise ValueError("use the original 0.13.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.14.0":
+            raise ValueError("use the original 0.14.0 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -920,7 +972,7 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.13.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.14.0 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
@@ -957,12 +1009,16 @@ def main():
             if len(forms)>len(FORM_ROLES) or len({slot for slot,_ in forms})!=len(forms) or any(slot>=len(FORM_ROLES) or not 0<fid<=0xffffff for slot,fid in forms):
                 parser.error("invalid form catalog entry")
             trailer=trailer[end:]
-        if trailer and (len(trailer)<9 or trailer[:4]!=b"AIDX" or u32(trailer[4:8])!=len(trailer)-8 or trailer[8] not in (1,2)):
-            parser.error("invalid atlas extension")
+        if trailer:
+            if len(trailer)<9 or trailer[:4]!=b"AIDX" or u32(trailer[4:8])>len(trailer)-8 or trailer[8] not in (1,2):
+                parser.error("invalid atlas extension")
+            extension = trailer[8+u32(trailer[4:8]):]
+            if extension and not extension.startswith(b"ARGR\x01"):
+                parser.error("invalid Ranger extension")
         if cursor > len(data) or not count:
             parser.error("invalid or empty lane data")
         args.out.mkdir(exist_ok=True, parents=True)
-        output = args.out / "ALife-FNV-0.13.0-local.zip"
+        output = args.out / "ALife-FNV-0.14.0-local.zip"
         personalize(args.template, output, data)
         print(f"Reused {count} baked lanes and {cells} indexed cells from {args.reuse_roads}")
         print(output)
@@ -977,6 +1033,8 @@ def main():
     dest = args.out / "roads.bin"
     dest.write_bytes(payload(graph))
     print(graph["stats"], "Missing lanes", graph["missing"], flush=True)
+    print("Ranger stations", {n: a["id"] if a else None for n,a in zip(RANGER_HUBS,graph["ranger"]["anchors"])},
+          "Missing Ranger lanes", graph["ranger"]["missing"], flush=True)
     print("Verified local form IDs", {row["role"]: f"{row['id']:08X}" for row in graph["forms"].values()})
     for i, attempts in graph["attempts"].items():
         if len(attempts) > 1:
@@ -994,7 +1052,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.13.0-local.zip"
+            output = args.out / "ALife-FNV-0.14.0-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return
