@@ -5,6 +5,7 @@ use nvforever_codemod::refs;
 
 #[derive(Default)]
 pub(super) struct Survey {
+    baked: [bool; ROADS.len()],
     paths: [Option<Trail>; ROADS.len()],
     recording: Option<(usize, Vec<Point>)>,
     note: String,
@@ -28,6 +29,11 @@ fn player() -> Option<Point> {
 
 impl Survey {
     pub fn load(&mut self) {
+        // The ZIP baker can populate this data slot after compilation.
+        static SLOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/roads.bin"));
+        let data = std::hint::black_box(SLOT);
+        let len = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
+        let lanes = data[20..].get(..len).unwrap_or_default();
         for (i, path) in self.paths.iter_mut().enumerate() {
             if let Some(bytes) = storage::get(&key(i)) {
                 *path = Trail::decode(i, &bytes);
@@ -35,7 +41,15 @@ impl Survey {
                     log::write(log::Level::Warn, "A-Life ignored invalid road data");
                 }
             }
+            if path.is_none() {
+                *path = crate::routes::baked(i, lanes);
+                self.baked[i] = path.is_some();
+            }
         }
+    }
+
+    pub fn is_baked(&self, road: usize) -> bool {
+        self.baked[road]
     }
 
     pub fn clear() {
@@ -89,7 +103,13 @@ impl Survey {
         };
         let mode = self.paths[i]
             .as_ref()
-            .map(|t| format!("recorded {:.0} units", t.length()))
+            .map(|t| {
+                format!(
+                    "{} {:.0} units",
+                    if self.baked[i] { "baked" } else { "recorded" },
+                    t.length()
+                )
+            })
             .unwrap_or_else(|| "automatic".into());
         let state = self
             .recording
@@ -129,6 +149,7 @@ impl Survey {
             if let Err(e) = storage::set(&key(i), &path.encode()) {
                 return e.message;
             }
+            self.baked[i] = false;
             self.paths[i] = Some(path);
             self.recording = None;
             self.note = "Survey complete".into();

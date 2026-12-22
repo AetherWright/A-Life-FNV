@@ -59,6 +59,8 @@ def update(handle, pos, route, speed, payload, owner=CORE):
 
 
 def script(name, params, result):
+    if name == "ALife_Gates":
+        return 20
     if name == "ALife_Modules":
         return 19
     if name in ("ALife_Record","ALife_Road"):
@@ -291,7 +293,7 @@ wagon().state = "materialized-online"
 road.visible = False
 tick(18)
 assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
-assert "0.6.0" in status_text() and "trader alias escort alias" in status_text()
+assert "0.7.0" in status_text() and "trader alias escort alias" in status_text()
 assert road.confidence == dict.fromkeys(road.actors, 4)
 guard = next(a for a in road.actors if a != road.trader)
 alias = road.aliases[road.trader]
@@ -457,11 +459,11 @@ road.player.x += 6400.
 tick()
 assert len(agents) == 12
 road.player.x -= 6400.
-assert "Choose" in meet()
+assert "already" in meet()
 event("game-loaded")
 assert not road.resources
 tick()
-assert "Choose" in meet()
+assert "already" in meet()
 assert json.loads(saved["mojave"])["parties"][0]["cargo"] == 4
 road.nearby = True
 
@@ -563,6 +565,57 @@ road.probe=False
 road.visible=True
 event("game-loaded")
 
+# A worker can acknowledge a staged position while still reporting virtual.
+def stage_patrol():
+    event("new-game")
+    tick()
+    assert "queued" in invoke("call-function",13,[Variant("int",6)],ctx).payload
+    tick(6)
+
+road.mojave = False
+stage_patrol()
+assert not road.actors
+tick(7)
+assert "timeout" in status_text()
+road.mojave = True
+previous_x=road.player.x
+road.player.x=-73728.
+road.buffered=102
+stage_patrol()
+assert len(road.actors)==2 and all(road.starts[i].x < road.player.x for i in road.actors)
+road.buffered=None
+road.player.x=previous_x
+stage_patrol()
+assert len(road.actors)==2 and len(agents)==11
+invoke("call-function",10,[],ctx)
+tick(2)
+assert not road.actors and len(agents)==12
+assert "already" in invoke("call-function",13,[Variant("int",6)],ctx).payload
+event("new-game")
+tick()
+def gate(*args):
+    return invoke("call-function",20,[Variant("int",n) for n in args],ctx).payload
+
+assert "off" in gate()
+assert "locked" in gate(1)
+assert "Locked" in invoke("call-function",13,[Variant("int",1)],ctx).payload
+tick()
+assert len(agents)==10 and "Locked" in invoke("call-function",13,[Variant("int",6)],ctx).payload
+event("before-save")
+event("game-loaded")
+tick()
+assert len(agents)==10 and "locked" in gate()
+for stage, active in [(35,12),(40,12),(66,10),(0,10)]:
+    road.stage=stage
+    tick()
+    assert len(agents)==active
+del road.named["vMojave"]
+tick()
+assert len(agents)==12 and "fail open" in gate()
+assert "off" in gate(0)
+event("game-loaded")
+
+road.mojave = False
 # Test a passage for each formation. A path goes across the player's
 # location and the two private bases carry the same real faction.
 for party, faction in [(1,301),(6,301),(7,301),(8,302)]:
@@ -810,7 +863,25 @@ assert road.paths[-1][-1].y > road.player.y
 assert all(q.x<=road.player.x and (q.y==road.player.y or q.x==road.player.x) for q in road.paths[-1])
 event("new-game")
 tick()
-assert "road-v1-1" not in saved and "automatic" in command(18,1)
+assert "road-v1-1" not in saved and ("baked" if "--baked" in sys.argv else "automatic") in command(18,1)
+
+if "--baked" in sys.argv:
+    # tests.test_mojave.fixture bakes the reverse supply route at deck height.
+    road.player=record(x=-69632.,y=-77824.,z=8376.)
+    days=(int(days*144)+5)/144
+    tick()
+    agent=next(a for a in agents.values() if getattr(a,"agent-key")=="mojave-01")
+    assert abs(agent.pos.z-8376)<1 and agent.route[0].x>agent.pos.x
+    assert abs(agent.pos.x-road.player.x)<250
+    agent.state="materialized-online"
+    tick(2)
+    assert not road.actors and "road not loaded" in status_text()
+    road.buffered=102
+    tick(13)
+    assert "baked+mesh" in status_text(),status_text()
+    road.buffered=None
+    event("new-game")
+    tick()
 
 # Load ten maximum-size survey keys using the actual host call fuel limit.
 import struct

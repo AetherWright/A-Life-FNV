@@ -2,3 +2,4 @@
 /mod.wasm
 __pycache__/
 /fragments/*/mod.wasm
+/generated/

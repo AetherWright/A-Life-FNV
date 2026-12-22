@@ -1,11 +1,13 @@
 """Build and verify the three NVForever components as one MO2 archive."""
+
+from mojave import SLOT
 import json
+import os
 import subprocess
 import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = (".", "fragments/patrols", "fragments/raiders")
@@ -19,7 +21,8 @@ def run(*args):
 
 def main():
     version = tomllib.loads((ROOT / "codemod.toml").read_text())["version"]
-    output = ROOT.parent / f"ALife-FNV-{version}.zip"
+    suffix = "-local" if "ALIFE_ROADS" in os.environ else ""
+    output = ROOT.parent / f"ALife-FNV-{version}{suffix}.zip"
     for module in MODULES:
         run("build", module)
         run("check", module)
@@ -41,10 +44,20 @@ def main():
                         raise RuntimeError(package.namelist())
                     for entry in entries:
                         data = package.read(base + entry)
+                        if (
+                            name == "alife-fnv"
+                            and entry == "mod.wasm"
+                            and not suffix
+                            and data.count(SLOT) != 1
+                        ):
+                            raise RuntimeError("Missing or ambiguous road data slot")
                         if data != (ROOT / module / entry).read_bytes():
                             raise RuntimeError(f"Package mismatch in {name}/{entry}")
-                        bundle.writestr(package.getinfo(base + entry), data,
-                                        compress_type=zipfile.ZIP_DEFLATED)
+                        bundle.writestr(
+                            package.getinfo(base + entry),
+                            data,
+                            compress_type=zipfile.ZIP_DEFLATED,
+                        )
         with zipfile.ZipFile(combined) as check:
             if check.testzip() is not None or len(check.namelist()) != 6:
                 raise RuntimeError("Archive verification failed")

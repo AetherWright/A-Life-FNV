@@ -133,3 +133,26 @@ impl Trail {
         out
     }
 }
+
+/// Locate a lane in the versioned, little-endian local bake. Use the
+/// exact same endpoint, length and continuity checks as completed surveys.
+pub fn baked(road: usize, bytes: &[u8]) -> Option<Trail> {
+    let mut data = bytes.strip_prefix(b"ALR1")?;
+    let mut target = None;
+    for i in 0..ROADS.len() {
+        let (count, body) = data.split_at_checked(2)?;
+        let n = u16::from_le_bytes(count.try_into().ok()?) as usize;
+        if n > LIMIT {
+            return None;
+        }
+        let (lane, rest) = body.split_at_checked(n * 12)?;
+        if i == road && n > 0 {
+            target = Some(lane)
+        }
+        data = rest;
+    }
+    if !data.is_empty() {
+        return None;
+    }
+    Trail::decode(road, target?)
+}

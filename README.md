@@ -1,8 +1,22 @@
-# A-Life FNV · 0.6.0
+# A-Life FNV · 0.7.0
 
 Three Rust code mods for **NVForever v0.10.1**. Six caravans, three patrols and three raiding parties travel between eight Mojave locations. One caravan or patrol at a time can become a pair of NPCs walking along its current route.
 
 [Implementation plan](docs/PLAN.md) · [Roadside encounters](src/guest/roadside.rs) · [Supplies](src/guest/roadside/supplies.rs) · [Shop deliveries](src/guest/shops.rs) · [Simulation](src/lib.rs) · [Map](src/map.rs)
+
+## Generate routes from FalloutNV.esm
+
+The standard ZIP runs with automatic navigation and saved walks. To customize it, put a clean `ALife-FNV-0.7.0.zip` and [mojave.py](tools/mojave.py) in the same directory. With Python 3.11 or newer, run this there, replacing the path with your own game master.
+
+```sh
+python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.7.0.zip
+```
+
+This only reads your master. It writes a local graph, a compact road file and **`generated/ALife-FNV-0.7.0-local.zip`**. Install that ZIP instead of the template. No Rust, fnvtool or Python packages are needed for this method. Keep the output local. New runs reuse those output names. A zero-lane run produces no new ZIP. Check the printed filename before installing.
+
+- `ALife_Road 1` should say **baked** if the Primm–Outpost route was found. A **recorded** walk wins over baked data on that save. Missing lanes use **automatic** navigation. Testing a staged pass too far from a baked route also uses automatic navigation.
+- Check the generator's `stats` and `Missing lanes` lines. A partial bake is allowed. `generated/mojave.json` lists marker coordinates, anchors, nearby edges, the eight hub matches and results for the ten travel lanes. The runtime consumes the ten lanes. Newly discovered markers are candidates for future settlements and jobs.
+- This first version supports the base master alone. It cannot see DLC or mod overrides, quest-enabled obstacles or dynamic roadblocks. Recheck bridges, fences and gates in game. Keep a separate test save.
 
 ## Install and check the split
 
@@ -20,14 +34,21 @@ Both helpers require this exact version of the core. If one is missing at load, 
 
 **Patrol test.** On an unused leg outdoors, run `ALife_Pass 6` and resume play. Once both soldiers start walking, expect `Patrols 2/64`. Use `ALife_End`, resume and check that the count returns to three. Try `ALife_Track 9` for a raiding party. Save and reload, then check a known recording with `ALife_Road 1` if you surveyed Primm–Outpost. Completed roads and shipments use the same save keys as 0.5.0.
 
+## Test quest gates
+
+**Off by default.** After testing patrols, use `ALife_Gates 1` outside an encounter and resume gameplay. This save now ties supply caravan 1 and patrol 6 to Ranger Jackson's *Can You Find It in Your Heart?* The parties pause in place and keep their existing cargo until the road is clear (stage 35) or the reward is collected (40). Stage 66 keeps the route locked. Missing quest data allows traffic. No quest stages are changed.
+
+Use `ALife_Gates` to inspect the stage, `ALife_Track 6` for the patrol and `ALife_Gates 0` to turn off the rule. With both parties locked and no active encounter, expect 5 caravans, 2 patrols and 3 raiders. Changes during an encounter take effect when it ends. NCR parties 3 and 7 stay available as controls.
+
 ## Test road navigation
 
-Check `ALife_Status` after returning to gameplay. Roads without a completed survey use automatic navigation.
+Check `ALife_Status` after returning to gameplay. Roads without a survey or a baked lane use automatic navigation.
 
 **Quick check.** Stand near a bend along the Mojave Outpost–Primm highway. Use `ALife_Track 1` to check the NCR supply caravan's direction, then `ALife_Pass 1`. Resume gameplay. Use `ALife_Status` when the pair appears. Watch the leader take the bend, trade partway through and let the escort catch up. A group can meet you once per leg. For a natural pass, leave the party unstaged.
 
 | Walking status | How the mod chose the path |
 | --- | --- |
+| `baked+mesh` or `baked` | The local ESM supplied the route. |
 | `recorded+mesh` or `recorded` | The road you walked supplies the turns. |
 | `road+mesh` or `road` | Nearby road objects suggest a local stretch. Check whether the leader stays on the pavement. |
 | `navmesh` | The game found a walkable path in the travel direction. It may cut across open country. |
@@ -54,7 +75,7 @@ For the full Outpost–Primm run, start on the road near either town. Enter **`A
 
 ## Test a roadside stop
 
-1. Keep a disposable save from before the meeting. Use `ALife_Status` to verify **0.6.0**.
+1. Keep a disposable save from before the meeting. Use `ALife_Status` to verify **0.7.0**.
 2. Stand outdoors in the Mojave on fairly level open ground. If a party is already present, check its number. Use `ALife_End` and let the game run for a second to clear it. Run `ALife_Meet 0` and close the console to bring in a stationary trader and escort. Each group gets one encounter per road leg. Choose another unused caravan with water if necessary.
 3. Activate the trader. **Trade opens dialogue** with purified water for 10 caps and stimpaks for 35. Buy water and compare your inventory, caps and `ALife_Track 0`. With a six-unit shipment, buying one leaves five for the destination. The direct sale should work even when status reports two aliases. An empty shipment can still sell medical supplies.
 4. Check `ALife_Status`. **carried** means the trader holds the shipment. **manifest** means the live reference is still unknown. **partial** means at least one stack could not be confirmed. Direct purchases work in all three modes. Try the native barter option separately. The engine may filter the goods. Items you sell to temporary NPCs can disappear when the encounter ends.
@@ -90,6 +111,7 @@ NCR patrols draw one supply unit at departure. An empty town leaves its departin
 
 | Console command | Purpose |
 | --- | --- |
+| `ALife_Gates` | Inspect the Outpost quest rule. Use 1 to enable or 0 to disable. |
 | `ALife_Modules` | Check world-sim ownership, active counts and errors. |
 | `ALife_Status` | Show version, party, mode, last request, actor states, available supplies and world totals. |
 | `ALife_Track 0` | Check route, progress, cargo, local danger and destination stock for IDs 0–11. |
@@ -109,7 +131,7 @@ A moving alias may have left its original coordinates. Use the interaction key f
 
 ## Limits of this build
 
-- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.6.0 module and pathing tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
+- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.7.0 module and pathing tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
 - Unrecorded journeys use straight lines between cell centers outside encounters. Natural encounters now check for walkers on the next gameplay frame after streaming in at 3,200 units. The old walking cutoff was 1,400. A loaded neighboring cell can host the pair when a nearby static object identifies the correct grid square and world. Terrain, active combat, other encounters and cell availability can delay a swap. Local movement still depends on engine pathfinding.
 - Water is strategic cargo. Stimpaks and caps belong to the encounter. A fall in carried water reduces the shipment, including losses to theft or native barter. Depositing extra goods never increases the shipment. A dead trader delivers nothing.
 - A passage lasts up to roughly 75 seconds of active walking checks. Interaction pauses movement for about 12 seconds. Corpses retire after roughly two minutes outside combat, on departure, time jumps or dismissal. A killed trader loses the shipment. Survivor injuries and deaths are not permanent across legs.
@@ -123,10 +145,13 @@ Use recent stable Rust via rustup, Git and the [v0.10.1 release](https://github.
 rustup target add wasm32-wasip2
 cargo test --workspace --locked
 cargo run --locked --example mojave
+python -m unittest tests.test_mojave
 python tools/package.py
 ```
 
 On Linux, set `NVFOREVER_DATA` to the game's Data folder for the optional game-file comparison. The packaging script requires Python 3.11+, builds and checks the three modules and their load order, then writes a verified six-file ZIP to the parent directory. The generated Wasm and ZIP are build outputs.
+
+For a source build with embedded lanes, run `python tools/mojave.py "/path/to/Data/FalloutNV.esm" --package`. Omitting both package options creates just the JSON and binary. The default build never picks up a previous bake implicitly.
 
 For an optional integration test of the compiled component, run the following in a Python virtual environment from this directory.
 

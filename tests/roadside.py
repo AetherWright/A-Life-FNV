@@ -48,6 +48,8 @@ class Road:
         self.named = {"NVVendorChestsCell":self.vendor_cell, "NCRFactionNV": 301,"VCaesarsLegionFaction": 302,
                       "LvlNCRTrooper": 303,"LvlLegionRaiderMelee": 304,
                       "Ammo9mm": 305, "Ammo556mm": 306}
+        self.named["vMojave"]=998
+        self.stage=25
         self.opened = []
         self.talked = []
         self.fights = []
@@ -216,6 +218,7 @@ class Road:
 
     def imports(self):
         return {
+            "stage": lambda q: self.stage,
             "resolve": lambda plugin, local: local,
             "by-editor-id": self.named.get,
             "editor-id": lambda i: "WastelandRoadStraightLongB" if i == 0xBCDE else self.edids.get(i),

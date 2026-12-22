@@ -81,8 +81,21 @@ fn define(owned: &mut Resources, formation: Formation) -> Result<Templates> {
             )
         }
         Formation::NcrSupply | Formation::NcrPatrol => {
-            let f = named("NCRFactionNV", "FACT")?;
-            let soldier = named("LvlNCRTrooper", "NPC_")?;
+            let f = named("NCRFactionNV", "FACT").or_else(|_| resolve(0x000A_46E7, "FACT"))?;
+            let soldier = named("LvlNCRTrooper", "NPC_")
+                .or_else(|_| resolve(0x0015_43E0, "NPC_"))
+                .or_else(|_| named("LvlNCRTrooperGun", "NPC_"))
+                .or_else(|e| {
+                    log::write(
+                        log::Level::Warn,
+                        &format!("A-Life NCR: {e}, using caravan guard"),
+                    );
+                    resolve(GUARD, "NPC_")
+                })?;
+            log::write(
+                log::Level::Info,
+                &format!("A-Life NCR faction {f:08X} soldier {soldier:08X}"),
+            );
             if formation.merchant() {
                 (
                     f,
@@ -128,7 +141,7 @@ fn define(owned: &mut Resources, formation: Formation) -> Result<Templates> {
             inventory: vec![],
             factions: vec![NpcFactionRank { faction, rank: 0 }],
         })
-        .map_err(message)?;
+        .map_err(|e| format!("{name} clone {base:08X}: {}", e.message))?;
         owned.0.push(form.handle);
         Ok(form.form_id)
     };
@@ -220,11 +233,26 @@ fn rendezvous(player: Vec3) -> Option<Vec3> {
 
 // Short local segments preserve the direction of the strategic road. The
 // engine drives the actual walker, including pathfinding and obstacle avoidance.
-fn approach(here: Vec3, p: Party) -> Option<Vec3> {
+fn approach(here: Vec3, cell: u32, p: Party) -> Option<Vec3> {
     let [x, y] = p.heading();
     [800., 560., 320.]
         .into_iter()
         .find_map(|d| ground(here, here.x - x * d, here.y - y * d))
+        .or_else(|| {
+            // At a cell boundary even the shortest approach may start across
+            // the seam. Accept it only with a verified buffered exterior cell.
+            let probe = Vec3 {
+                x: here.x - x * 800.,
+                y: here.y - y * 800.,
+                z: here.z,
+            };
+            if same_grid(here, probe) {
+                return None;
+            }
+            let pos = ground(probe, probe.x, probe.y)?;
+            spawn_cell(here, cell, pos)?;
+            Some(pos)
+        })
 }
 
 fn destination(here: Vec3, start: Vec3, p: Party) -> Option<Vec3> {
@@ -754,9 +782,16 @@ impl Roadside {
         }
     }
 
+    pub fn busy(&self) -> bool {
+        self.stop.is_some() || self.request.is_some()
+    }
+
     pub fn meet(&mut self, id: usize, w: &World, passing: bool) -> String {
         if self.stop.is_some() || self.request.is_some() {
             return self.status();
+        }
+        if id < 9 && (passing || id < 6) && !w.can_stop(id) {
+            return format!("Party {id} already stopped or arrived. Wait for the next leg.");
         }
         if !w.can_stop(id) || (!passing && id >= 6) {
             return "Choose an unused caravan (0-5) or use ALife_Pass for patrols (6-8).".into();
@@ -1028,16 +1063,16 @@ impl Roadside {
         let cell = refs::cell(player).map_err(message)?;
         let candidate = if let Some((id, n)) = self.request {
             if !w.can_stop(id) {
-                return Err("This caravan has already stopped or arrived".into());
+                return Err(format!("Party {id} already stopped or arrived"));
             }
             let a = agents
                 .iter()
                 .find(|a| a.id == id)
-                .ok_or("No engine slot for this party")?;
+                .ok_or_else(|| format!("Party {id} has no agent. Check ALife_Modules"))?;
             if n == 0 {
                 // Use the real wagon's worldspace filter for an explicit test meeting.
                 let pos = if self.passing {
-                    approach(here, w.parties[id])
+                    approach(here, cell, w.parties[id])
                 } else {
                     rendezvous(here)
                 }
@@ -1047,10 +1082,24 @@ impl Roadside {
                 return Ok(());
             }
             if n > 9 {
-                return Err("Meeting timed out. Try outdoors in the Mojave.".into());
+                return Err(format!(
+                    "Party {id} timeout | online {} | distance {:.0}",
+                    a.online,
+                    distance(a.pos, here)
+                ));
             }
             self.request = Some((id, n + 1));
-            if !online(a) || distance(a.pos, here) > 1500. {
+            // A staged patrol can acknowledge its move in the worker store
+            // before the renderer marks it online. Verify the player world
+            // separately in that case. Natural passes always require online.
+            let confirmed = id >= 6
+                && n >= 3
+                && !online(a)
+                && matches!(
+                    script::call("GetParentWorldspace", Some(player), &[]),
+                    Ok(Value::Form(WASTELAND_NV))
+                );
+            if (!online(a) && !confirmed) || distance(a.pos, here) > 1500. {
                 return Ok(());
             }
             Some((id, a, a.pos))
@@ -1073,7 +1122,7 @@ impl Roadside {
                         return None;
                     }
                     let anchor = if distance(here, a.pos) < 180. && survey.get(p).is_none() {
-                        approach(here, w.parties[id])?
+                        approach(here, cell, w.parties[id])?
                     } else {
                         a.pos
                     };
@@ -1085,7 +1134,7 @@ impl Roadside {
             return Ok(());
         };
         let p = w.parties[id];
-        let (points, actor_cell, walk) = if self.request.is_none() || self.passing {
+        let (points, actor_cell, mut walk) = if self.request.is_none() || self.passing {
             navigation::passage(here, cell, anchor, p, survey.get(p), self.request.is_some())?
         } else {
             (
@@ -1094,6 +1143,13 @@ impl Roadside {
                 navigation::Walk::default(),
             )
         };
+        if survey.is_baked(p.road) {
+            walk.mode = match walk.mode {
+                "recorded" => "baked",
+                "recorded+mesh" => "baked+mesh",
+                other => other,
+            };
+        }
         let formation = Formation::of(id);
         if let std::collections::btree_map::Entry::Vacant(slot) = self.templates.entry(formation) {
             let mut resources = Resources::default();

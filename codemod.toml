@@ -1,6 +1,6 @@
 id = "alife-fnv"
 name = "A-Life FNV | Caravans and shared simulation"
-version = "0.6.0"
+version = "0.7.0"
 api = "0.3"
 runtime = "wasm"
 component = "mod.wasm"

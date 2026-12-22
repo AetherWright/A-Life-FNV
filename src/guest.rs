@@ -59,6 +59,7 @@ struct Session {
 }
 
 thread_local! {
+    static GATES_ID: Cell<u32> = const {Cell::new(0)};
     static MODULES_ID: Cell<u32> = const {Cell::new(0)};
     static ROAD_ID: Cell<u32> = const {Cell::new(0)};
     static RECORD_ID: Cell<u32> = const {Cell::new(0)};
@@ -168,6 +169,18 @@ impl CodeModV03 for Mojave {
             )
             .map_err(|e| e.message)
         };
+        GATES_ID.set(
+            script::register(
+                "ALife_Gates",
+                &[script::Param {
+                    name: "enabled".into(),
+                    kind: script::ParamType::Int,
+                    optional: true,
+                }],
+                script::ParamType::Text,
+            )
+            .map_err(|e| e.message)?,
+        );
         ROAD_ID.set(road_command("ALife_Road")?);
         RECORD_ID.set(road_command("ALife_Record")?);
         SHOPS_ID.set(
@@ -260,6 +273,45 @@ impl CodeModV03 for Mojave {
     }
 
     fn call_function(id: u32, args: &[Value], _: &CallCtx) -> Result<Value, String> {
+        if id == GATES_ID.get() {
+            return SESSION.with_borrow_mut(|s| {
+                let Some(w) = s.world.as_mut() else {
+                    return Ok(Value::Text(s.status()));
+                };
+                if !args.is_empty() {
+                    let Some(n @ (0 | 1)) = args[0].as_int() else {
+                        return Ok(Value::Text("Use ALife_Gates 1 or 0".into()));
+                    };
+                    if s.road.busy() {
+                        return Ok(Value::Text("End the encounter first".into()));
+                    }
+                    w.gates = n == 1;
+                    s.elapsed = 0.5;
+                }
+                let stage = w.gates.then(outpost_stage).flatten();
+                if !args.is_empty() {
+                    w.apply_outpost_stage(w.gates, stage);
+                }
+                let text = if !w.gates {
+                    "Quest gates off".into()
+                } else if let Some(n) = stage {
+                    format!(
+                        "vMojave {n} | Outpost supply 1 and patrol 6 {}",
+                        if matches!(n, 35 | 40) {
+                            "open"
+                        } else {
+                            "locked"
+                        }
+                    )
+                } else {
+                    "vMojave unavailable | fail open".into()
+                };
+                if !args.is_empty() {
+                    s.save();
+                }
+                Ok(Value::Text(text))
+            });
+        }
         if id == MODULES_ID.get() {
             return Ok(Value::Text(SESSION.with_borrow(|s| {
                 if s.world.is_some() {
@@ -331,6 +383,9 @@ impl CodeModV03 for Mojave {
                 let Some(w) = &s.world else {
                     return Ok(Value::Text(s.status()));
                 };
+                if w.locked(index) {
+                    return Ok(Value::Text("Locked by vMojave. Check ALife_Gates".into()));
+                }
                 Ok(Value::Text(s.road.meet(index, w, id == PASS_ID.get())))
             });
         }
@@ -352,7 +407,7 @@ impl CodeModV03 for Mojave {
                 };
                 let (from,to) = p.endpoints();
                 let i = index.unwrap();
-                let supply = if (6..8).contains(&i) && w.short[i-6] { " | short of supplies" } else { "" };
+                let supply = if w.locked(i) {" | locked by vMojave"} else if (6..8).contains(&i) && w.short[i-6] { " | short of supplies" } else { "" };
                 Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{} | road {}",
                     Formation::of(i).label(), p.role, TOWNS[from].0, TOWNS[to].0, p.progress, ROADS[p.road].2,
                     p.cargo,w.risk[p.road],w.stock[to],CAP,p.road)))
@@ -360,6 +415,12 @@ impl CodeModV03 for Mojave {
         }
         Ok(Value::Text(SESSION.with_borrow(Session::status)))
     }
+}
+
+fn outpost_stage() -> Option<u16> {
+    use nvforever_codemod::{forms, quests};
+    let q = forms::by_editor_id("vMojave")?;
+    quests::stage(q).ok()
 }
 
 impl Session {
@@ -438,6 +499,10 @@ impl Session {
             self.survey.sample(true);
             self.road.travel(w);
         }
+        if (first || changed || self.elapsed + dt >= 0.5) && !self.road.busy() {
+            let stage = w.gates.then(outpost_stage).flatten();
+            w.apply_outpost_stage(w.gates, stage);
+        }
         if w.advance_with_stop(now, self.road.id()) != 0 {
             return;
         }
@@ -452,6 +517,11 @@ impl Session {
         let scale = game_time::time_scale();
         let local = world_sim::list_sim_agents();
         let agents = self.traffic.visible(&local);
+        for a in agents.iter().filter(|a| w.locked(a.id)) {
+            if let Err(e) = a.retire() {
+                log::write(log::Level::Warn, &e);
+            }
+        }
         let before = self
             .road
             .id()
@@ -460,7 +530,7 @@ impl Session {
         self.road.tick(w, &agents, &self.survey);
         let mut rows = Vec::with_capacity(w.parties.len());
         for (id, p) in w.parties.iter().enumerate() {
-            if self.road.held(id) {
+            if self.road.held(id) || w.locked(id) {
                 continue;
             }
             let (from, to) = p.endpoints();

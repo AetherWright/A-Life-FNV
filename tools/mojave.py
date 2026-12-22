@@ -1,0 +1,547 @@
+"""Bake a local FalloutNV.esm into a marker graph and bidirectional travel lanes.
+Python 3.11+, standard library only. No Bethesda data is shipped with the mod.
+"""
+
+import argparse
+from collections import defaultdict
+from heapq import heappop, heappush
+import json
+from math import ceil, dist, isfinite, floor
+from pathlib import Path
+import re
+from struct import iter_unpack, pack, unpack_from
+import os
+import subprocess
+import sys
+import zlib
+import zipfile
+import tempfile
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+# Must match the stable indices in src/map.rs. The last three are approaches.
+HUBS = [
+    ("Goodsprings", -18, 0),
+    ("Primm", -14, -14),
+    ("Mojave Outpost", -21, -25),
+    ("Nipton", -8, -23),
+    ("Novac", 5, -9),
+    ("Camp McCarran", -5, 18),
+    ("Nellis Air Force Base", 6, 29),
+    ("Jacobstown", -27, 22),
+]
+LANES = [(0, 1), (1, 2), (2, 3), (1, 3), (3, 4), (4, 5), (5, 6), (5, 7), (7, 0), (0, 5)]
+ICONS = "unknown city settlement encampment landmark cave factory monument military office town_ruins urban_ruins sewer metro vault".split()
+ROAD = re.compile(r"asphalt|highway|pavement|(?:dirt|wasteland)?road(?!side)", re.I)
+MAX_RECORD = 64 << 20
+
+
+def u32(data):
+    return unpack_from("<I", data)[0]
+
+
+def string(data):
+    return data.split(b"\0", 1)[0].decode("cp1252", "replace")
+
+
+def fields(data):
+    pos = 0
+    extended = None
+    while pos < len(data):
+        if len(data) - pos < 6:
+            raise ValueError("truncated subrecord header")
+        tag, size = unpack_from("<4sH", data, pos)
+        pos += 6
+        if extended is not None:
+            size, extended = extended, None
+        if pos + size > len(data):
+            raise ValueError(f"truncated {tag!r}")
+        if tag == b"XXXX":
+            if size != 4:
+                raise ValueError("invalid XXXX")
+            extended = u32(data[pos:])
+        else:
+            yield tag, data[pos : pos + size]
+        pos += size
+    if extended is not None:
+        raise ValueError("orphan XXXX")
+
+
+def records(f, end, worlds, world=None, cell=None, depth=0):
+    """Walk groups by bounds. Persistent references need no XCLC of their own."""
+    if depth > 16:
+        raise ValueError("excessive group depth")
+    while f.tell() < end:
+        start = f.tell()
+        header = f.read(24)
+        if len(header) != 24:
+            raise ValueError(f"short header at {start}")
+        tag, size, flags, form = unpack_from("<4sIII", header)
+        if tag == b"GRUP":
+            stop = start + size
+            if size < 24 or stop > end:
+                raise ValueError(f"bad group at {start}")
+            # For GRUP the flags and FormID bytes hold the label and group type.
+            if form == 0 and header[8:12] not in (b"WRLD", b"LTEX", b"TXST"):
+                f.seek(stop)
+                continue
+            if form == 1 and flags not in worlds:
+                f.seek(stop)
+                continue
+            yield from records(
+                f,
+                stop,
+                worlds,
+                flags if form == 1 else world,
+                flags if form in (6, 8, 9, 10) else cell,
+                depth + 1,
+            )
+            continue
+        stop = start + 24 + size
+        if stop > end:
+            raise ValueError(f"record crosses group at {start}")
+        if flags & 0x20 or tag not in (
+            b"TES4",
+            b"WRLD",
+            b"LTEX",
+            b"TXST",
+            b"CELL",
+            b"REFR",
+            b"NAVM",
+            b"LAND",
+        ):
+            f.seek(stop)
+            continue
+        if size > MAX_RECORD:
+            raise ValueError("oversized record")
+        data = f.read(size)
+        if flags & 0x40000:
+            expected = u32(data)
+            if expected > MAX_RECORD:
+                raise ValueError("oversized compressed record")
+            stream = zlib.decompressobj()
+            data = stream.decompress(data[4:], expected + 1)
+            if len(data) != expected or not stream.eof or stream.unused_data:
+                raise ValueError(f"bad compression at {start}")
+        if tag == b"REFR" and b"XMRK" not in data:
+            continue
+        yield tag, form, flags, world, cell, list(fields(data))
+
+
+def load(path):
+    worlds, cells, textures, sets, layers, meshes, markers = (
+        set(),
+        {},
+        {},
+        {},
+        {},
+        {},
+        {},
+    )
+    with path.open("rb") as f:
+        if f.read(4) != b"TES4":
+            raise ValueError("expected a New Vegas master")
+        f.seek(0)
+        for tag, fid, flags, world, cell, subs in records(
+            f, path.stat().st_size, worlds
+        ):
+            s = dict(subs)
+            name = string(s.get(b"EDID", b""))
+            if tag == b"TES4" and b"MAST" in s:
+                raise ValueError("use the standalone FalloutNV.esm, not an override")
+            if tag == b"WRLD" and name.casefold() == "wastelandnv":
+                worlds.add(fid)
+            elif tag == b"TXST":
+                sets[fid] = name + " " + string(s.get(b"TX00", b""))
+            elif tag == b"LTEX":
+                textures[fid] = name, u32(s.get(b"TNAM", bytes(4)))
+            elif world not in worlds:
+                continue
+            elif tag == b"CELL":
+                cells[fid] = unpack_from("<ii", s[b"XCLC"]) if b"XCLC" in s else None
+            elif tag == b"REFR" and b"XMRK" in s and cell is not None:
+                marker = dict(
+                    subs[next(i for i, v in enumerate(subs) if v[0] == b"XMRK") + 1 :]
+                )
+                label = string(marker.get(b"FULL", b"")).strip()
+                if (
+                    not label
+                    or not marker.get(b"TNAM")
+                    or len(s.get(b"DATA", b"")) < 12
+                ):
+                    continue
+                xyz = unpack_from("<fff", s[b"DATA"])
+                icon = marker[b"TNAM"][0]
+                if all(isfinite(x) and abs(x) <= 500000 for x in xyz):
+                    markers[fid] = dict(
+                        name=label,
+                        editor=name,
+                        cell=cell,
+                        xyz=xyz,
+                        type=icon,
+                        icon=ICONS[icon] if icon < len(ICONS) else "unknown",
+                        disabled=bool(flags & 0x800),
+                    )
+            elif tag == b"LAND":
+                layers[cell] = [
+                    (t, b) for t, b in subs if t in (b"BTXT", b"ATXT", b"VTXT")
+                ]
+            elif tag == b"NAVM" and not flags & 0x800:
+                parent, nv, nt, ne, _, _ = unpack_from("<6I", s[b"DATA"])
+                arrays = tuple(
+                    b"".join(d for t, d in subs if t == k)
+                    for k in (b"NVVX", b"NVTR", b"NVEX")
+                )
+                if parent != cell or tuple(map(len, arrays)) != (
+                    12 * nv,
+                    16 * nt,
+                    10 * ne,
+                ):
+                    raise ValueError(f"NAVM {fid:08X} count or parent mismatch")
+                meshes[fid] = (cell, *arrays)
+    if len(worlds) != 1 or not meshes:
+        raise ValueError("no unique WastelandNV exterior with NAVM data")
+    roads = {
+        i for i, (n, t) in textures.items() if ROAD.search(n + " " + sets.get(t, ""))
+    }
+    marks = {i: m for i, m in markers.items() if m["cell"] in cells}
+    return cells, layers, roads, meshes, marks
+
+
+def paint(layers, roads):
+    # One byte per 128-unit sample. Blend non-road paint back out too.
+    grid = bytearray(4 * 289)
+    offset = None
+    for tag, data in layers:
+        if tag in (b"BTXT", b"ATXT"):
+            tex, quadrant = unpack_from("<IB", data)
+            if quadrant > 3:
+                raise ValueError("bad LAND quadrant")
+            offset = quadrant * 289
+            value = 255 if tex in roads else 0
+            if tag == b"BTXT":
+                grid[offset : offset + 289] = bytes([value]) * 289
+                offset = None
+        elif offset is not None:
+            for pos, opacity in iter_unpack("<H2xf", data):
+                if pos < 289 and 0 <= opacity <= 1:
+                    i = offset + pos
+                    grid[i] = round(grid[i] * (1 - opacity) + value * opacity)
+            offset = None
+    return grid
+
+
+def painted(grid, xy, p):
+    x, y = (min(32, max(0, round((p[i] - xy[i] * 4096) / 128))) for i in (0, 1))
+    quadrant = (x >= 16) + 2 * (y >= 16)
+    return grid[quadrant * 289 + (y - 16 * (y >= 16)) * 17 + x - 16 * (x >= 16)] >= 96
+
+
+class Network:
+    def __init__(self, cells, layers, roads, meshes):
+        self.points, self.cost, self.links = {}, {}, {}
+        self.bins = defaultdict(list)
+        self.preferred = self.painted = 0
+        for fid, (cell, vertices, triangles, links) in meshes.items():
+            if cells.get(cell) is None:
+                continue
+            grid = paint(layers.get(cell, []), roads)
+            verts = list(iter_unpack("<fff", vertices))
+            ports = list(iter_unpack("<IIH", links))
+            for index, (a, b, c, *edges, flags, cover) in enumerate(
+                iter_unpack("<3H3hHH", triangles)
+            ):
+                if flags & (8 | 512) or max(a, b, c) >= len(verts):
+                    continue
+                va, vb, vc = verts[a], verts[b], verts[c]
+                area = (vb[0] - va[0]) * (vc[1] - va[1]) - (vc[0] - va[0]) * (
+                    vb[1] - va[1]
+                )
+                if abs(area) < 0.01:
+                    continue
+                p = tuple((x + y + z) / 3 for x, y, z in zip(va, vb, vc))
+                if not all(isfinite(v) and abs(v) <= 500000 for v in p):
+                    continue
+                key = (fid << 16) | index
+                self.points[key] = p
+                self.bins[floor(p[0] / 2048), floor(p[1] / 2048)].append(key)
+                asphalt = painted(grid, cells[cell], p)
+                self.painted += asphalt
+                self.preferred += bool(flags & 64)
+                self.cost[key] = 0.45 if flags & 64 else 0.6 if asphalt else 1.0
+                neighbors = []
+                for side, edge in enumerate(edges):
+                    if edge < 0:
+                        continue
+                    target = fid
+                    if flags & (1 << side):
+                        if edge >= len(ports) or ports[edge][0] != 0:
+                            continue
+                        _, target, edge = ports[edge]
+                    neighbors.append((target << 16) | edge)
+                self.links[key] = neighbors
+        # A return trip must be possible on every seam. Drop one-way and broken links.
+        raw = self.links
+        self.links = {}
+        for k, adjacent in raw.items():
+            self.links[k] = [
+                (
+                    v,
+                    dist(self.points[k], self.points[v])
+                    * (self.cost[k] + self.cost[v])
+                    / 2,
+                )
+                for v in adjacent
+                if v > k and k in raw.get(v, ())
+            ]
+        for k, adjacent in self.links.items():
+            for v, w in adjacent:
+                if v > k:
+                    self.links[v].append((k, w))
+
+    def snap(self, point):
+        x, y = (floor(v / 2048) for v in point[:2])
+        candidates = (
+            k
+            for i in range(x - 1, x + 2)
+            for j in range(y - 1, y + 2)
+            for k in self.bins.get((i, j), ())
+            if self.links[k]
+        )
+
+        def gap(k):
+            return dist(point, self.points[k][: len(point)])
+
+        key = min(candidates, key=gap, default=None)
+        return key if key is not None and gap(key) <= 2048 else None
+
+    def paths(self, start, targets, budget=float("inf")):
+        pending = set(targets)
+        seen, prev, queue = {start: 0.0}, {}, [(0.0, start)]
+        while queue and pending:
+            d, k = heappop(queue)
+            if seen[k] < d:
+                continue
+            if k in pending:
+                path = [k]
+                while path[-1] != start:
+                    path.append(prev[path[-1]])
+                yield k, [self.points[i] for i in reversed(path)]
+                pending.remove(k)
+            for v, w in self.links[k]:
+                nd = d + w
+                if nd <= budget and nd < seen.get(v, float("inf")):
+                    seen[v], prev[v] = nd, k
+                    heappush(queue, (nd, v))
+
+
+def lane_points(path):
+    # Thin the centerline for the bounded walking window. Final in-game
+    # navmesh queries still check each leg against loaded geometry.
+    out = [path[0]]
+    for p in path[1:-1]:
+        if dist(p, out[-1]) >= 210:
+            out.append(p)
+    if len(out) > 1 and dist(out[-1], path[-1]) < 90:
+        out.pop()
+    out.append(path[-1])
+    samples = [out[0]]
+    for a, b in zip(out, out[1:]):
+        length = dist(a, b)
+        if length < 1 or length > 1250:
+            return []
+        n = ceil(length / 480)
+        samples.extend(
+            tuple(x + (y - x) * i / n for x, y in zip(a, b)) for i in range(1, n + 1)
+        )
+    return samples if len(samples) <= 1536 else []
+
+
+def center(hub):
+    return tuple((c + 0.5) * 4096 for c in hub[1:])
+
+
+def bake(path):
+    cells, layers, roads, meshes, marks = load(path)
+    net = Network(cells, layers, roads, meshes)
+    if not net.points or not marks:
+        raise ValueError("missing usable triangles or named WastelandNV markers")
+    snaps = {}
+    for fid, m in marks.items():
+        k = net.snap(m["xyz"]) if not m["disabled"] else None
+        if k is not None:
+            snaps[fid] = k
+            m["anchor"] = net.points[k]
+    # Propose only nearby marker pairs, and require a real route for each.
+    pairs = defaultdict(set)
+    for i in snaps:
+        neighbors = sorted(
+            (dist(marks[i]["xyz"], marks[j]["xyz"]), j) for j in snaps if j != i
+        )
+        for d, j in neighbors[:4]:
+            if d <= 30000:
+                pairs[min(i, j)].add(max(i, j))
+    edges = []
+    for i, group in sorted(pairs.items()):
+        targets = defaultdict(list)
+        for j in sorted(group):
+            targets[snaps[j]].append(j)
+        for k, line in net.paths(snaps[i], targets, 40000):
+            length = round(sum(map(dist, line, line[1:])), 1)
+            for j in targets[k]:
+                edges.append(
+                    dict(
+                        a=i,
+                        b=j,
+                        length=length,
+                        path=[[round(x, 2) for x in p] for p in line],
+                    )
+                )
+    # Use the closest correctly named marker within the save's hub bounds.
+    # A localized master or a gate in another world may require an approach.
+    hubs = []
+    for hub in HUBS:
+        xy = center(hub)
+        options = [
+            (dist(xy, net.points[k][:2]), fid, k)
+            for fid, k in snaps.items()
+            if marks[fid]["name"].casefold() == hub[0].casefold()
+            and dist(xy, net.points[k][:2]) <= 7200
+        ]
+        _, fid, key = min(options) if options else (0, None, net.snap(xy))
+        hubs.append(dict(name=hub[0], marker=fid, triangle=key))
+    lanes, missing = {}, {}
+    for i, (a, b) in enumerate(LANES):
+        start, end = hubs[a]["triangle"], hubs[b]["triangle"]
+        if None in (start, end):
+            missing[i] = "no nearby endpoint"
+            continue
+        line = next(net.paths(start, [end]), None)
+        if line is None:
+            missing[i] = "disconnected"
+            continue
+        points = lane_points(line[1])
+        if not points or sum(map(dist, points, points[1:])) > 2.5 * dist(
+            center(HUBS[a]), center(HUBS[b])
+        ):
+            missing[i] = "outside runtime limits"
+            continue
+        lanes[i] = points
+    stats = dict(
+        cells=len(cells),
+        meshes=len(meshes),
+        triangles=len(net.points),
+        preferred=net.preferred,
+        painted=net.painted,
+        road_textures=len(roads),
+        nodes=len(marks),
+        snapped=len(snaps),
+        edges=len(edges),
+        baked=len(lanes),
+    )
+    return dict(
+        version=1,
+        world="WastelandNV",
+        stats=stats,
+        nodes=marks,
+        edges=edges,
+        hubs=hubs,
+        lanes=lanes,
+        missing=missing,
+    )
+
+
+def binary(lanes):
+    data = bytearray(b"ALR1")
+    for index in range(len(LANES)):
+        points = lanes.get(index, [])
+        data.extend(pack("<H", len(points)))
+        for p in points:
+            data.extend(pack("<fff", *p))
+    return data
+
+
+SLOT = b"ALIFE-ROADS-V1!!" + bytes([254]) * (4 + 184344)
+
+
+def personalize(template, dest, lanes):
+    """Fill only the fixed-size data slot, retaining the original ZIP and code."""
+    if template.resolve() == dest.resolve():
+        raise ValueError("choose a separate destination")
+    ids = ("alife-fnv", "alife-patrols", "alife-raiders")
+    names = [
+        f"NVForever/CodeMods/{i}/{file}"
+        for i in ids
+        for file in ("codemod.toml", "mod.wasm")
+    ]
+    if not lanes or len(lanes) > 184344 or not lanes.startswith(b"ALR1"):
+        raise ValueError("invalid route data")
+    with zipfile.ZipFile(template) as src:
+        if sorted(src.namelist()) != sorted(names) or any(
+            item.file_size > 8 << 20 for item in src.infolist()
+        ):
+            raise ValueError("expected the six files of the A-Life FNV release ZIP")
+        files = {key: src.read(key) for key in names}
+    for i, mod in enumerate(ids):
+        meta = tomllib.loads(files[names[2 * i]].decode())
+        if meta["id"] != mod or meta["version"] != "0.7.0":
+            raise ValueError("use the original 0.7.0 ZIP")
+    core = files[names[1]]
+    if core.count(SLOT) != 1:
+        raise ValueError("expected exactly one empty road slot. Use a fresh template.")
+    payload = pack("<I", len(lanes)) + lanes
+    files[names[1]] = core.replace(
+        SLOT, SLOT[:16] + payload.ljust(len(SLOT) - 16, bytes([254]))
+    )
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        generated = Path(tmp) / dest.name
+        with zipfile.ZipFile(generated, "w", compression=zipfile.ZIP_DEFLATED) as out:
+            for key, data in files.items():
+                out.writestr(key, data)
+        with zipfile.ZipFile(generated) as check:
+            if check.testzip() is not None:
+                raise ValueError("local ZIP verification failed")
+        generated.replace(dest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("esm", type=Path)
+    parser.add_argument("--out", type=Path, default=Path("generated"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--template",
+        type=Path,
+        help="fill the data slot in a clean 0.7.0 ZIP (no Rust needed)",
+    )
+    mode.add_argument(
+        "--package", action="store_true", help="compile local routes into a private ZIP"
+    )
+    args = parser.parse_args()
+    graph = bake(args.esm)
+    args.out.mkdir(exist_ok=True, parents=True)
+    (args.out / "mojave.json").write_text(
+        json.dumps(graph, ensure_ascii=False), encoding="utf-8"
+    )
+    dest = args.out / "roads.bin"
+    dest.write_bytes(binary(graph["lanes"]))
+    print(graph["stats"], "Missing lanes", graph["missing"], flush=True)
+    if args.package or args.template:
+        if not graph["lanes"]:
+            raise SystemExit(
+                "No lanes passed validation. Inspect mojave.json before building."
+            )
+        if args.template:
+            output = args.out / "ALife-FNV-0.7.0-local.zip"
+            personalize(args.template, output, dest.read_bytes())
+            print(output)
+            return
+        subprocess.run(
+            [sys.executable, str(ROOT / "tools/package.py")],
+            check=True,
+            env=dict(os.environ, ALIFE_ROADS=str(dest.resolve())),
+        )
+
+
+if __name__ == "__main__":
+    main()

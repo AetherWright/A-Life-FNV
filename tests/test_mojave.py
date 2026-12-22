@@ -1,0 +1,190 @@
+"""Synthetic records, no assets or coordinates read from a game installation."""
+
+from pathlib import Path
+from struct import pack, unpack_from
+import tempfile
+import unittest
+import zipfile
+import zlib
+from tools import mojave as m
+
+
+def sub(tag, data):
+    return pack("<4sH", tag, len(data)) + data
+
+
+def rec(tag, fid, data, flags=0):
+    if flags & 0x40000:
+        data = pack("<I", len(data)) + zlib.compress(data)
+    return pack("<4sIIIIHH", tag, len(data), flags, fid, 0, 15, 0) + data
+
+
+def group(label, kind, data):
+    label = label if isinstance(label, bytes) else pack("<I", label)
+    return pack("<4sI4sI8x", b"GRUP", len(data) + 24, label, kind) + data
+
+
+def marker(fid, name, xy, flags=0):
+    return rec(
+        b"REFR",
+        fid,
+        sub(b"XMRK", b"")
+        + sub(b"FULL", name + b"\0")
+        + sub(b"TNAM", b"\x03\0")
+        + sub(b"DATA", pack("<6f", *xy, 8376, 0, 0, 0)),
+        flags,
+    )
+
+
+def mesh(fid, cell, points, neighbor, back, kind, water):
+    verts = bytearray()
+    triangles = bytearray()
+    for j, (x, y) in enumerate(points):
+        for dx, dy in [(-20, -10), (20, -10), (0, 20)]:
+            verts.extend(pack("<fff", x + dx, y + dy, 8376))
+        left, right = j - 1, j + 1 if j + 1 < len(points) else -1
+        flags = 64 if j == 1 else 0
+        if water and j == 5:
+            flags |= 512
+        if back and j == 0:
+            left, flags = 0, flags | 1
+        if not back and right < 0:
+            right, flags = 0, flags | 2
+        triangles.extend(
+            pack("<3H3hHH", 3 * j, 3 * j + 1, 3 * j + 2, left, right, -1, flags, 0)
+        )
+    header = pack("<6I", cell, len(verts) // 12, len(points), 1, 0, 0)
+    link = pack("<IIH", kind, neighbor, len(points) - 1 if back else 0)
+    data = (
+        sub(b"DATA", header)
+        + sub(b"NVVX", verts)
+        + sub(b"NVTR", triangles)
+        + sub(b"NVEX", link)
+    )
+    return rec(b"NAVM", fid, data, 0x40000)
+
+
+def fixture(kind=0, water=False):
+    a, b = m.center(m.HUBS[1]), m.center(m.HUBS[2])
+    points = [tuple(x + (y - x) * j / 159 for x, y in zip(a, b)) for j in range(160)]
+    marks = (
+        marker(1, b"Primm", a)
+        + marker(2, b"Mojave Outpost", b)
+        + marker(3, b"Closed", a, 0x800)
+    )
+    marks += marker(4, b"Primm South", points[33]) + marker(5, b"North", points[90])
+    persistent = rec(b"CELL", 40, b"") + group(40, 6, group(40, 8, marks))
+    ext = b""
+    for i in range(2):
+        cell = 41 + i
+        land = rec(
+            b"LAND",
+            71 + i,
+            b"".join(sub(b"BTXT", pack("<IB3x", 3, j)) for j in range(4)),
+        )
+        nav = mesh(101 - i, cell, points[i * 80 : i * 80 + 80], 100 + i, i, kind, water)
+        ext += rec(b"CELL", cell, sub(b"XCLC", pack("<ii", -14, -14))) + group(
+            cell, 6, group(cell, 9, land + nav)
+        )
+    wrld = rec(b"WRLD", 11, sub(b"EDID", b"WastelandNV\0")) + group(
+        11, 1, persistent + group(0, 4, group(0, 5, ext))
+    )
+    wrld += rec(b"WRLD", 12, sub(b"EDID", b"Elsewhere\0")) + group(
+        12, 1, group(40, 6, marker(9, b"Ignore", a))
+    )
+    textures = group(b"LTEX", 0, rec(b"LTEX", 3, sub(b"TNAM", pack("<I", 99))))
+    textures += group(b"TXST", 0, rec(b"TXST", 99, sub(b"TX00", b"asphalt.dds\0")))
+    return rec(b"TES4", 0, b"") + textures + group(b"WRLD", 0, wrld)
+
+
+class Graph(unittest.TestCase):
+    def graph(self, data):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "Test.esm"
+            path.write_bytes(data)
+            return m.bake(path)
+
+    def test_cross_cell(self):
+        g = self.graph(fixture())
+        self.assertEqual(g["stats"]["nodes"], 5)
+        self.assertEqual(g["stats"]["snapped"], 4)
+        self.assertEqual(g["stats"]["preferred"], 2)
+        self.assertEqual(g["stats"]["painted"], 160)
+        self.assertTrue(any(e["a"] == 4 and e["b"] == 5 for e in g["edges"]))
+        self.assertEqual(set(g["lanes"]), {1})
+        self.assertEqual(g["nodes"][1]["icon"], "encampment")
+        data = m.binary(g["lanes"])
+        self.assertEqual(data[:6], b"ALR1\0\0")
+        self.assertEqual(unpack_from("<H", data, 6)[0], len(g["lanes"][1]))
+        self.assertEqual(unpack_from("<fff", data, 8), (-55296, -55296, 8376))
+
+    def test_no_shortcuts(self):
+        for data in [fixture(1), fixture(3), fixture(water=True)]:
+            self.assertEqual(self.graph(data)["missing"][1], "disconnected")
+
+    def test_fields(self):
+        self.assertEqual(
+            list(m.fields(sub(b"XXXX", pack("<I", 3)) + b"TEST\0\0abc")),
+            [(b"TEST", b"abc")],
+        )
+        for data in (b"x", fixture()[:-3], fixture().replace(b"TES4", b"JUNK", 1)):
+            with self.assertRaises(ValueError):
+                self.graph(data)
+
+    def test_preferred_detour(self):
+        # A longer chain of preferred triangles beats the short unpainted path.
+        coords = [(0, 0), (100, 0), (200, 0), (50, 50), (150, 50)]
+        adj = [(1, 3), (0, 2), (1, 4), (0, 4), (3, 2)]
+        vertices = b"".join(
+            pack("<fff", x + dx, y + dy, 0.0)
+            for x, y in coords
+            for dx, dy in [(-1, -1), (1, -1), (0, 2)]
+        )
+        for preferred, expected in [(False, 3), (True, 4)]:
+            triangles = b"".join(
+                pack(
+                    "<3H3hHH",
+                    3 * i,
+                    3 * i + 1,
+                    3 * i + 2,
+                    a,
+                    b,
+                    -1,
+                    64 if preferred and i >= 3 else 0,
+                    0,
+                )
+                for i, (a, b) in enumerate(adj)
+            )
+            net = m.Network({1: (0, 0)}, {}, set(), {0: (1, vertices, triangles, b"")})
+            self.assertEqual(len(next(net.paths(0, [2]))[1]), expected)
+
+    def test_template(self):
+        with tempfile.TemporaryDirectory() as temp:
+            src = Path(temp) / "original.zip"
+            dest = Path(temp) / "local.zip"
+            with zipfile.ZipFile(src, "w") as out:
+                for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
+                    root = "NVForever/CodeMods/" + name + "/"
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.7.0"')
+                    out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
+            data = m.binary({1: [(1.0, 2.0, 3.0)]})
+            m.personalize(src, dest, data)
+            with zipfile.ZipFile(src) as a, zipfile.ZipFile(dest) as b:
+                for key in a.namelist():
+                    if key.endswith("alife-fnv/mod.wasm"):
+                        self.assertEqual(len(a.read(key)), len(b.read(key)))
+                        self.assertIn(data, b.read(key))
+                    else:
+                        self.assertEqual(a.read(key), b.read(key))
+            with self.assertRaises(ValueError):
+                m.personalize(dest, src, data)
+
+    def test_alpha(self):
+        data = [(b"ATXT", pack("<IB3x", 2, 3)), (b"VTXT", pack("<H2xf", 18, 0.8))]
+        grid = m.paint(data, {2})
+        self.assertTrue(m.painted(grid, (0, 0), (2176, 2176)))
+        self.assertFalse(m.painted(grid, (0, 0), (2304, 2176)))
+
+
+if __name__ == "__main__":
+    unittest.main()

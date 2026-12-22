@@ -126,6 +126,22 @@ The [API 0.3 limits](https://github.com/LootJunkieAzza/NVForever/blob/47c967af3a
 3. Feed the same shipment through roadside sales, theft and shop delivery. Only credit the player for cargo accounted for at the destination. Test a missed delivery, a return trip and a killed escort.
 4. For night identification, test [world and bone light anchors](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/schemas/codemod/wit-v02/world.wit#L115-L155) with dim caravan point lights and patrol spotlights. Check distance culling, real actor references, frame cost and cleanup before enabling lights.
 
+## 0.7.0 local ESM routes
+
+[mojave.py](../tools/mojave.py) reads a single unmodified base master with 24-byte record and group headers, bounded zlib decompression and XXXX subrecord sizes. It follows the WastelandNV world group, including persistent children without a grid coordinate. Named XMRK references provide FULL, TNAM and DATA. Keep raw IDs and names. A marker's icon describes its map appearance and does not assign a faction or economy. Disabled markers stay in the report without generating edges.
+
+[New Vegas navmeshes](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/docs/spec-notes/navmesh.md#L14-L44) have per-mesh vertices, triangle-local neighbors and indexed NVEX links across seams. Several meshes can occupy one cell. Require reciprocal walkable edges, reject deleted, degenerate and water triangles, and skip ledges and conditional portals. In the [upstream survey](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/docs/spec-notes/navmesh.md#L80-L109) only 3,712 of 826,351 triangles across six masters carry the preferred bit. It is a routing preference, with no guarantee that an entire highway is marked.
+
+[Landscape layers](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/docs/spec-notes/world.md#L182-L191) are BTXT and ATXT/VTXT in this format. Match LTEX names and TXST diffuse names heuristically. Sample blended opacity on the quadrant grid at the triangle center. Dijkstra weights 3D center distances by mean traversal cost (preferred 0.45, road paint 0.6, other dry ground 1). A painted cell alone cannot connect disconnected triangles. Cover has no routing weight.
+
+Each enabled marker can anchor to a connected triangle center within 2,048 units. Try the four closest other anchored markers within 30,000 units and a weighted cost ceiling of 40,000. The JSON keeps successful paths. For each existing strategic lane, independently connect matching hub anchors, using cell-center approaches when names or marker positions disagree. Thin the centerline for short walking windows. Reject gaps over 1,250, paths over 1,536 samples and excessive detours. Triangle centers and subsequent thinning can cut corners. Live navmesh checks and manual surveys remain important.
+
+The [build script](../build.rs) reserves a fixed data slot loaded via `include_bytes!`. The ALR1 payload stores ten little-endian u16 counts, each followed by that many XYZ float32 triples. Python fills the empty slot in the shipped core or Cargo compiles a local payload from ALIFE_ROADS. The [reader](../src/routes.rs) checks lengths, endpoints, continuity and finite coordinates. Completed walks override baked lanes without copying the bake into saves. Never commit game-derived output.
+
+The optional [Outpost rule](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/crates/fnv-game/walkthrough/find-it-in-your-heart.actions.json) reads vMojave and pauses parties 1 and 6 across travel, encounter selection, map registration, interception and cargo loss. Only the opt-in setting is saved. The stage comes from the host. This is a design choice for the two assignments, including party 6's initial sweep.
+
+For staged patrols only, a nearby projected position plus a confirmed player world can substitute for a delayed online flag after three polls. Ordinary encounters still require a streamed-in agent. The original failed staging attempt lacks a status trace. Check `ALife_Status` for timeout distance and online state, then check module ownership and whether that leg was used.
+
 ## Implementation sequence
 
 ### 1. Make one road believable

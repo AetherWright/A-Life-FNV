@@ -118,6 +118,11 @@ pub struct World {
     short: [bool; 2],
     #[serde(default)]
     retail: Retail,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gates: bool,
+    // Recompute from the loaded quest before advancing. Never persist quest state.
+    #[serde(skip)]
+    outpost_locked: bool,
 }
 
 impl World {
@@ -148,6 +153,8 @@ impl World {
             patrol_seen: [false; 3],
             short: [false; 2],
             retail: Retail::default(),
+            gates: false,
+            outpost_locked: false,
         }
     }
     pub fn cursor(&self) -> u64 {
@@ -202,8 +209,18 @@ impl World {
         self.advance_with_stop(target, None)
     }
 
+    pub fn locked(&self, id: usize) -> bool {
+        self.outpost_locked && matches!(id, 1 | 6)
+    }
+
+    pub fn apply_outpost_stage(&mut self, enabled: bool, stage: Option<u16>) {
+        self.gates = enabled;
+        self.outpost_locked = enabled && stage.is_some_and(|n| !matches!(n, 35 | 40));
+    }
+
     pub fn can_stop(&self, id: usize) -> bool {
-        self.visited.iter().chain(&self.patrol_seen).nth(id) == Some(&false)
+        !self.locked(id)
+            && self.visited.iter().chain(&self.patrol_seen).nth(id) == Some(&false)
             && self.parties[id].progress < ROADS[self.parties[id].road].2
     }
 
@@ -249,7 +266,7 @@ impl World {
             }
         }
         for id in 0..self.parties.len() {
-            if Some(id) == stop {
+            if Some(id) == stop || self.locked(id) {
                 continue;
             }
             let p = &mut self.parties[id];
@@ -293,7 +310,9 @@ impl World {
                 .parties
                 .iter()
                 .enumerate()
-                .filter(|(j, other)| *j != id && other.role == p.role && other.road == r)
+                .filter(|(j, other)| {
+                    *j != id && !self.locked(*j) && other.role == p.role && other.road == r
+                })
                 .count() as i32;
             let score = match p.role {
                 Role::Caravan => {
@@ -355,9 +374,11 @@ impl World {
             }
             let close =
                 |p: &Party| p.road == raider.road && p.offset().abs_diff(raider.offset()) <= 1;
+            let locked = self.outpost_locked;
             let risk = &mut self.risk[raider.road];
             if self.parties.iter().enumerate().any(|(i, p)| {
                 Some(i) != stop
+                    && !(locked && i == 6)
                     && p.role == Role::Patrol
                     && close(p)
                     && self.short.get(i - 6) != Some(&true)
@@ -367,11 +388,10 @@ impl World {
                 let p = &mut self.parties[id];
                 p.reverse = !p.reverse;
                 p.progress = ROADS[p.road].2 - p.progress;
-            } else if let Some((_, victim)) = self
-                .parties
-                .iter_mut()
-                .enumerate()
-                .find(|(i, p)| Some(*i) != stop && close(p) && p.cargo > 0)
+            } else if let Some((_, victim)) =
+                self.parties.iter_mut().enumerate().find(|(i, p)| {
+                    Some(*i) != stop && !(locked && *i == 1) && close(p) && p.cargo > 0
+                })
             {
                 let taken = victim.cargo.min(3);
                 victim.cargo -= taken;

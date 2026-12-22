@@ -208,3 +208,26 @@ fn patrols_are_held_once_and_contracts_rejoin_without_teleporting() {
     let heading = p.heading();
     assert!(heading[0] * opposite[0] + heading[1] * opposite[1] < -0.999);
 }
+
+#[test]
+fn outpost_quest_freezes_both_parties_without_catchup() {
+    let mut world = World::new(0);
+    let start = world.clone();
+    world.apply_outpost_stage(true, Some(25));
+    for i in 1..=144 {
+        world.advance(i);
+    }
+    for id in [1, 6] {
+        assert!(!world.begin_stop(id));
+        assert_eq!(world.parties()[id], start.parties()[id]);
+    }
+    assert_ne!(world.parties()[3], start.parties()[3]);
+    let mut restored = World::restore(&world.snapshot()).unwrap();
+    restored.apply_outpost_stage(true, Some(66));
+    assert!(restored.locked(6));
+    restored.apply_outpost_stage(true, Some(35));
+    restored.advance(145);
+    assert!(restored.begin_stop(1));
+    assert!(restored.begin_stop(6));
+    assert_eq!(restored.parties()[1].cargo(), 6);
+}

@@ -60,3 +60,25 @@ fn reject_teleports_and_unbounded_input() {
     assert!(Trail::new(vec![[0.; 3]; 2]).is_none());
     assert!(Trail::decode(2, &[]).is_none());
 }
+
+#[test]
+fn binary_lanes_reject_partial_or_corrupt_geometry() {
+    use alife_fnv::routes::baked;
+    let mut bytes = b"ALR1".to_vec();
+    bytes.extend([0, 0]);
+    bytes.extend(101u16.to_le_bytes());
+    let [x, y] = center(1);
+    let [u, v] = center(2);
+    for i in 0..=100 {
+        let t = i as f32 / 100.;
+        for n in [x + t * (u - x), y + t * (v - y), 8100.] {
+            bytes.extend(n.to_le_bytes());
+        }
+    }
+    bytes.extend([0; 16]);
+    assert_eq!(baked(1, &bytes).unwrap().at(0.), [x, y, 8100.]);
+    assert!(baked(0, &bytes).is_none());
+    assert!(baked(1, &bytes[..bytes.len() - 1]).is_none());
+    bytes[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(baked(1, &bytes).is_none());
+}
