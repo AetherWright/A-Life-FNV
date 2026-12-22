@@ -546,13 +546,22 @@ def bake(path, road_first=False):
         if None in (start, end):
             missing[i] = "no nearby endpoint"
             continue
-        limit = 2.5 * dist(center(HUBS[a]), center(HUBS[b]))
+        # The mountain crossing from Jacobstown wraps around the range.
+        limit = (3.5 if i == 8 else 2.5) * dist(center(HUBS[a]), center(HUBS[b]))
         points, attempts[i] = route(net, start, end, limit, road_first)
         if points:
             lanes[i] = points
         else:
             missing[i] = attempts[i][0]["error"]
+    # Keep only exterior grids with NAVM. Skip ambiguous coordinates.
+    index = {}
+    for cell in {parts[0] for parts in meshes.values()}:
+        xy = cells.get(cell)
+        if xy is not None:
+            index[xy] = cell if xy not in index else None
+    grids = sorted((x, y, fid) for (x, y), fid in index.items() if fid)
     stats = dict(
+        indexed_cells=len(grids),
         cells=len(cells),
         meshes=len(meshes),
         triangles=len(net.points),
@@ -565,7 +574,8 @@ def bake(path, road_first=False):
         baked=len(lanes),
     )
     return dict(
-        version=1,
+        version=2,
+        grids=grids,
         world="WastelandNV",
         stats=stats,
         nodes=marks,
@@ -587,7 +597,20 @@ def binary(lanes):
     return data
 
 
-SLOT = b"ALIFE-ROADS-V1!!" + bytes([254]) * (4 + 184344)
+def payload(graph):
+    grids = graph["grids"]
+    if len(grids) > 8192:
+        raise ValueError("exterior index exceeds 8192 cells")
+    return (
+        b"ALR2"
+        + pack("<I", len(grids))
+        + b"".join(pack("<hhI", *row) for row in grids)
+        + binary(graph["lanes"])
+    )
+
+
+CAPACITY = 184344 + 8 + 8192 * 8
+SLOT = b"ALIFE-ROADS-V2!!" + bytes([254]) * (4 + CAPACITY)
 
 
 def personalize(template, dest, lanes):
@@ -600,7 +623,7 @@ def personalize(template, dest, lanes):
         for i in ids
         for file in ("codemod.toml", "mod.wasm")
     ]
-    if not lanes or len(lanes) > 184344 or not lanes.startswith(b"ALR1"):
+    if not lanes or len(lanes) > CAPACITY or not lanes.startswith(b"ALR2"):
         raise ValueError("invalid route data")
     with zipfile.ZipFile(template) as src:
         if sorted(src.namelist()) != sorted(names) or any(
@@ -610,8 +633,8 @@ def personalize(template, dest, lanes):
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.7.0":
-            raise ValueError("use the original 0.7.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.8.0":
+            raise ValueError("use the original 0.8.0 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -643,7 +666,7 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.7.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.8.0 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
@@ -655,7 +678,7 @@ def main():
         json.dumps(graph, ensure_ascii=False), encoding="utf-8"
     )
     dest = args.out / "roads.bin"
-    dest.write_bytes(binary(graph["lanes"]))
+    dest.write_bytes(payload(graph))
     print(graph["stats"], "Missing lanes", graph["missing"], flush=True)
     for i, attempts in graph["attempts"].items():
         if len(attempts) > 1:
@@ -673,7 +696,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.7.0-local.zip"
+            output = args.out / "ALife-FNV-0.8.0-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return

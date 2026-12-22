@@ -27,13 +27,17 @@ fn player() -> Option<Point> {
     point.iter().all(|x| x.is_finite()).then_some(point)
 }
 
+pub(super) fn bake() -> &'static [u8] {
+    // The ZIP baker can populate this data slot after compilation.
+    static SLOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/roads.bin"));
+    let data = std::hint::black_box(SLOT);
+    let len = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
+    data[20..].get(..len).unwrap_or_default()
+}
+
 impl Survey {
     pub fn load(&mut self) {
-        // The ZIP baker can populate this data slot after compilation.
-        static SLOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/roads.bin"));
-        let data = std::hint::black_box(SLOT);
-        let len = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
-        let lanes = data[20..].get(..len).unwrap_or_default();
+        let lanes = bake();
         for (i, path) in self.paths.iter_mut().enumerate() {
             if let Some(bytes) = storage::get(&key(i)) {
                 *path = Trail::decode(i, &bytes);

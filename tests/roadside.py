@@ -35,6 +35,8 @@ class Road:
         self.starts = {}
         self.probe = False
         self.buffered = None
+        self.indexed = None
+        self.range = 300.
         self.vendors = {0x104C79:0x104C78,0xE2882:0xDA729,0x140DA9:0x13D6A7,0x8CD28:0x8CD27}
         self.boxes = dict(zip(self.vendors, [0x104C7A, 0x401, 0x402, 0x403]))
         self.vendor_cell = 0x512
@@ -77,7 +79,7 @@ class Road:
         return Variant("ok", record(handle=handle, form_id=base))
 
     def spawn(self, spec):
-        assert spec.base in self.bases and spec.cell == (self.buffered or 101)
+        assert spec.base in self.bases and spec.cell == (self.indexed or self.buffered or 101)
         if self.fail == "guard" and self.actors:
             return Variant("err", record(code="failed", message="guard rejected"))
         live = 0xFF000000 + self.serial
@@ -150,7 +152,7 @@ class Road:
         # Only the code-mod gameplay dispatcher is available, not the
         # game's full extender registry. Reject unsupported verbs.
         if name == "GetFirstRefInCell" and args[1] == Variant("int",200):
-            assert args[0].payload in (101,102)
+            assert args[0].payload in (101,102,self.indexed)
             self.walk = list(self.actors) if self.probe else []
             return Variant("form", 12)
         if name == "GetFirstRefInCell":
@@ -223,7 +225,7 @@ class Road:
             "by-editor-id": self.named.get,
             "editor-id": lambda i: "WastelandRoadStraightLongB" if i == 0xBCDE else self.edids.get(i),
             "form-type": lambda f: ("NPC_" if f in (0x15C4DA, 0xED4D1,303,304) or f in self.vendors.values()
-                                    else "CELL" if f==self.vendor_cell
+                                    else "CELL" if f in (self.vendor_cell,self.indexed)
                                     else "CONT" if f==500
                                     else "FACT" if f in (301,302)
                                     else "AMMO" if f in (305,306) else "ALCH"),
@@ -240,7 +242,7 @@ class Road:
             "is-dead": lambda a: self.live(a) in self.dead,
             "in-combat": lambda a: self.live(a) in self.combat,
             "is-disabled": lambda ref: False,
-            "distance": lambda a, b: 300. if self.nearby else 4100.,
+            "distance": lambda a, b: self.range if self.nearby else 8000.,
             "actors-in-radius": self.nearby_ids,
             "refs-in-radius": self.refs_in_radius,
             "set-confidence": self.layer,

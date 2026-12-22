@@ -156,6 +156,38 @@ fn nearby(here: Vec3, p: Party) -> Option<Trail> {
     Trail::new(chain)
 }
 
+// A deliberate test of the distant handoff. Never relocate a surveyed
+// party off its route just to force the test to succeed.
+pub(super) fn distant(here: Vec3, cell: u32, p: Party, line: Option<&Trail>) -> Option<Vec3> {
+    let [dx, dy] = p.heading();
+    let closest = line.map(|l| l.closest(xyz(here)));
+    [5600., 4800., 4000., 3200., 2400.]
+        .into_iter()
+        .find_map(|d| {
+            let start = if let (Some(l), Some(at)) = (line, closest) {
+                if distance(here, vec3(l.at(at))) > 1100. {
+                    return None;
+                }
+                let off = at + if p.reverse { d } else { -d };
+                if !(0. ..=l.length()).contains(&off) {
+                    return None;
+                }
+                vec3(l.at(off))
+            } else {
+                let x = here.x - d * dx;
+                let y = here.y - d * dy;
+                let z = spatial_query::sample_terrain_height(x, y)? + 6.;
+                Vec3 { x, y, z }
+            };
+            if !(2400. ..=STREAM_IN).contains(&distance(start, here)) {
+                return None;
+            }
+            let pair = positions(here, start)?;
+            spawn_cell(here, cell, pair[0])?;
+            Some(start)
+        })
+}
+
 fn window(
     line: &Trail,
     reverse: bool,
@@ -170,16 +202,30 @@ fn window(
         return None;
     }
     let mut start = line.closest(xyz(anchor));
-    if staged || distance(here, vec3(line.at(start))) < 200. {
+    if staged {
         start = closest - dir * 800.;
+    } else if distance(here, vec3(line.at(start))) < MIN_START {
+        // A late handoff must begin upstream, including on a bend.
+        if (start - closest) * dir > 900. {
+            return None;
+        }
+        start = [3400., 2800., 2200.]
+            .into_iter()
+            .map(|d| (closest - dir * d).clamp(0., line.length()))
+            .find(|&d| distance(here, vec3(line.at(d))) >= MIN_START)?;
     }
     start = start.clamp(0., line.length());
-    let end = (start + dir * ((closest - start) * dir + 1500.).clamp(800., 4900.))
-        .clamp(0., line.length());
+    let (exit, cap) = if staged {
+        (1500., 4900.)
+    } else {
+        (2800., 9400.)
+    };
+    let end =
+        (start + dir * ((closest - start) * dir + exit).clamp(800., cap)).clamp(0., line.length());
     let from = vec3(line.at(start));
     if distance(here, from) < 180.
         || distance(here, from) > STREAM_IN + 256.
-        || (!staged && distance(from, anchor) > 1500.)
+        || (!staged && distance(from, anchor) > 4400.)
         || (end - start).abs() < 400.
     {
         return None;
@@ -188,7 +234,7 @@ fn window(
 }
 
 // Retain visible corners and elevation changes. Only called for short
-// sections (at most 32 samples), never on the full recorded route.
+// sections (at most 56 samples), never on the full recorded route.
 fn turns(points: &[Vec3], out: &mut Vec<Vec3>) {
     let a = points[0];
     let b = *points.last().unwrap();
@@ -328,7 +374,7 @@ pub(super) fn passage(
                 pair[0] = start;
                 pair[1].z += dz;
             }
-            if points.len() > 32 {
+            if points.len() > 56 {
                 return Err("Road section too dense".into());
             }
             let mut route = vec![pair[0]];
@@ -339,8 +385,29 @@ pub(super) fn passage(
             return Err("Recorded road not loaded".into());
         }
     }
+    let anchor = if !staged && distance(here, anchor) < MIN_START {
+        let [dx, dy] = p.heading();
+        if (anchor.x - here.x) * dx + (anchor.y - here.y) * dy > 900. {
+            return Err("Party already passing".into());
+        }
+        [3400., 2700., 2200., 2000.]
+            .into_iter()
+            .find_map(|d| {
+                let x = here.x - dx * d;
+                let y = here.y - dy * d;
+                let z = spatial_query::sample_terrain_height(x, y)? + 6.;
+                let q = Vec3 { x, y, z };
+                if (z - here.z).abs() > d * 0.35 {
+                    return None;
+                }
+                spawn_cell(here, cell, q).map(|_| q)
+            })
+            .ok_or("Waiting for distant approach")?
+    } else {
+        anchor
+    };
     let pair = positions(here, anchor).ok_or("No safe ground for escort")?;
     let actor_cell = spawn_cell(here, cell, pair[0]).ok_or("Waiting for road cell")?;
-    let goal = destination(here, pair[0], p).ok_or("No safe onward terrain")?;
+    let goal = destination(here, pair[0], p, staged).ok_or("No safe onward terrain")?;
     Ok((pair, actor_cell, plan(&[pair[0], goal], "terrain")?))
 }

@@ -82,3 +82,56 @@ fn binary_lanes_reject_partial_or_corrupt_geometry() {
     bytes[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(baked(1, &bytes).is_none());
 }
+
+#[test]
+fn indexed_cells_use_signed_coordinates_and_master_ids() {
+    use alife_fnv::routes::grid_cell;
+    let mut bytes = b"ALR2".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    for (x, y, id) in [(-18i16, -20i16, 42u32), (-18, 2, 64), (0, 0, 0xff001234)] {
+        bytes.extend(x.to_le_bytes());
+        bytes.extend(y.to_le_bytes());
+        bytes.extend(id.to_le_bytes());
+    }
+    assert_eq!(grid_cell(&bytes, -18, -20), Some(42));
+    assert_eq!(grid_cell(&bytes, -18, 2), Some(64));
+    assert_eq!(grid_cell(&bytes, -17, -20), None);
+    assert_eq!(grid_cell(&bytes, 0, 0), None);
+    bytes.pop();
+    assert_eq!(grid_cell(&bytes, -18, -20), None);
+}
+
+#[test]
+fn only_baked_jacobstown_accepts_the_measured_detour() {
+    use alife_fnv::routes::baked;
+    let [x, y] = center(7);
+    let [u, v] = center(0);
+    let length = (x - u).hypot(y - v);
+    let detour = |total: f32| {
+        let h = ((total * 0.5).powi(2) - (length * 0.5).powi(2)).sqrt();
+        let mid = [
+            (x + u) * 0.5 + h * (v - y) / length,
+            (y + v) * 0.5 + h * (x - u) / length,
+        ];
+        let mut points = Vec::new();
+        for (a, b) in [([x, y], mid), (mid, [u, v])] {
+            for i in 0..465 {
+                let t = i as f32 / 465.;
+                points.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 8300.]);
+            }
+        }
+        points.push([u, v, 8300.]);
+        let mut bytes = b"ALR2".to_vec();
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(b"ALR1");
+        bytes.extend([0; 16]);
+        bytes.extend(931u16.to_le_bytes());
+        let line = Trail::new(points).unwrap();
+        assert!(Trail::decode(8, &line.encode()).is_none());
+        bytes.extend(line.encode());
+        bytes.extend([0; 2]);
+        baked(8, &bytes)
+    };
+    assert!(detour(325061.9).is_some());
+    assert!(detour(359010.3).is_none());
+}

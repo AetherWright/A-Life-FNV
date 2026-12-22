@@ -43,7 +43,11 @@ impl Trail {
         Some(Self { points, offsets })
     }
 
-    pub fn surveyed(road: usize, mut points: Vec<Point>) -> Option<Self> {
+    pub fn surveyed(road: usize, points: Vec<Point>) -> Option<Self> {
+        Self::validate(road, points, 2.5)
+    }
+
+    fn validate(road: usize, mut points: Vec<Point>, detour: f32) -> Option<Self> {
         let &(a, b, _) = ROADS.get(road)?;
         if near(*points.first()?, b) {
             points.reverse();
@@ -57,7 +61,7 @@ impl Trail {
         let line = Self::new(points)?;
         let [x, y] = center(a);
         let [u, v] = center(b);
-        (line.length() <= 2.5 * (x - u).hypot(y - v)).then_some(line)
+        (line.length() <= detour * (x - u).hypot(y - v)).then_some(line)
     }
 
     // Fixed-width, per-road save key. Avoid a large JSON parse on game load.
@@ -70,6 +74,9 @@ impl Trail {
     }
 
     pub fn decode(road: usize, bytes: &[u8]) -> Option<Self> {
+        Self::from_bytes(road, bytes, 2.5)
+    }
+    fn from_bytes(road: usize, bytes: &[u8], detour: f32) -> Option<Self> {
         if bytes.len() > LIMIT * 12 || !bytes.len().is_multiple_of(12) {
             return None;
         }
@@ -83,7 +90,7 @@ impl Trail {
                 })
             })
             .collect();
-        Self::surveyed(road, points)
+        Self::validate(road, points, detour)
     }
 
     pub fn length(&self) -> f32 {
@@ -134,10 +141,38 @@ impl Trail {
     }
 }
 
-/// Locate a lane in the versioned, little-endian local bake. Use the
-/// exact same endpoint, length and continuity checks as completed surveys.
+fn split_bake(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    if let Some(v2) = bytes.strip_prefix(b"ALR2") {
+        let (count, data) = v2.split_at_checked(4)?;
+        let n = u32::from_le_bytes(count.try_into().ok()?) as usize;
+        if n > 8192 {
+            return None;
+        }
+        data.split_at_checked(n * 8)
+    } else {
+        Some((&[], bytes))
+    }
+}
+
+/// Sorted exterior grid keys avoid scanning the master or allocating a map on load.
+pub fn grid_cell(bytes: &[u8], x: i16, y: i16) -> Option<u32> {
+    let (index, _) = split_bake(bytes)?;
+    let rows = index.as_chunks::<8>().0;
+    let i = rows
+        .binary_search_by_key(&(x, y), |r| {
+            (
+                i16::from_le_bytes([r[0], r[1]]),
+                i16::from_le_bytes([r[2], r[3]]),
+            )
+        })
+        .ok()?;
+    let id = u32::from_le_bytes(rows[i][4..].try_into().ok()?);
+    (1..=0x00ff_ffff).contains(&id).then_some(id)
+}
+
+/// The longer mountain detour is allowed only for baked road 8.
 pub fn baked(road: usize, bytes: &[u8]) -> Option<Trail> {
-    let mut data = bytes.strip_prefix(b"ALR1")?;
+    let mut data = split_bake(bytes)?.1.strip_prefix(b"ALR1")?;
     let mut target = None;
     for i in 0..ROADS.len() {
         let (count, body) = data.split_at_checked(2)?;
@@ -154,5 +189,5 @@ pub fn baked(road: usize, bytes: &[u8]) -> Option<Trail> {
     if !data.is_empty() {
         return None;
     }
-    Trail::decode(road, target?)
+    Trail::from_bytes(road, target?, if road == 8 { 3.5 } else { 2.5 })
 }

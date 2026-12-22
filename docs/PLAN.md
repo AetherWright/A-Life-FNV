@@ -146,6 +146,14 @@ The optional [Outpost rule](https://github.com/LootJunkieAzza/NVForever/blob/v0.
 
 For staged patrols only, a nearby projected position plus a confirmed player world can substitute for a delayed online flag after three polls. Ordinary encounters still require a streamed-in agent. The original failed staging attempt lacks a status trace. Check `ALife_Status` for timeout distance and online state, then check module ownership and whether that leg was used.
 
+## 0.8.0 earlier roadside encounters
+
+The road file now wraps ALR1 with ALR2, a little-endian u32 count and up to 8,192 sorted (i16 grid X, i16 grid Y, u32 local CELL) rows. Include only unambiguous WastelandNV grids with navmeshes. Use the index after checking the player's world, a live terrain sample and the resolved CELL type. A nearby static remains the fallback. The [host terrain provider](https://github.com/LootJunkieAzza/NVForever/blob/v0.10.1/engine/nvf-play/src/codemod_p2b.rs#L1676-L1684) can lack samples for unloaded terrain. Never force a distant cell to load.
+
+The stream-in and stream-out radii are 6,144 and 8,192 units. Keep live walkers out to 7,680 under ordinary conditions. Check stale projections against fractional progress, especially on long roads. Retry failed natural placement on the next poll. Late approaches try to put the leader about 3,400 units upstream. Reject a pair with either position closer than 1,888 units. Extend the path up to 9,400 units to cover the approach and exit. Track the requested starting distance separately from actor discovery and rendering. The live encounter count stays at one.
+
+The first base-master road-first test found nine lanes. Jacobstown–Goodsprings had a 359,010-unit centerline and a 325,062-unit route via shared edges with 81% estimated road paint. A 3.5× distance limit for baked lane 8 admits the latter while rejecting the former. Keep 2.5× for other lanes and all saved walks. Travel schedules are unchanged, so this long route has faster abstract motion. The reported geometry and visible distance still need live verification.
+
 ## Implementation sequence
 
 ### 1. Make one road believable

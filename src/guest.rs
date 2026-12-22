@@ -66,6 +66,7 @@ thread_local! {
     static SHOPS_ID: Cell<u32> = const { Cell::new(0) };
     static DELIVERIES_ID: Cell<u32> = const { Cell::new(0) };
     static BUY_ID: Cell<u32> = const { Cell::new(0) };
+    static APPROACH_ID:Cell<u32>=const{Cell::new(0)};
     static PASS_ID: Cell<u32> = const { Cell::new(0) };
     static MEET_ID: Cell<u32> = const { Cell::new(0) };
     static TRADE_ID: Cell<u32> = const { Cell::new(0) };
@@ -124,6 +125,18 @@ impl CodeModV03 for Mojave {
         MEET_ID.set(
             script::register(
                 "ALife_Meet",
+                &[script::Param {
+                    name: "party".into(),
+                    kind: script::ParamType::Int,
+                    optional: false,
+                }],
+                script::ParamType::Text,
+            )
+            .map_err(|e| e.message)?,
+        );
+        APPROACH_ID.set(
+            script::register(
+                "ALife_Approach",
                 &[script::Param {
                     name: "party".into(),
                     kind: script::ParamType::Int,
@@ -377,7 +390,7 @@ impl CodeModV03 for Mojave {
                 s.road.request_trade(None, id == TALK_ID.get())
             })));
         }
-        if id == MEET_ID.get() || id == PASS_ID.get() {
+        if id == MEET_ID.get() || id == PASS_ID.get() || id == APPROACH_ID.get() {
             let index = args.first().and_then(Value::as_int).unwrap_or(-1) as usize;
             return SESSION.with_borrow_mut(|s| {
                 let Some(w) = &s.world else {
@@ -386,7 +399,12 @@ impl CodeModV03 for Mojave {
                 if w.locked(index) {
                     return Ok(Value::Text("Locked by vMojave. Check ALife_Gates".into()));
                 }
-                Ok(Value::Text(s.road.meet(index, w, id == PASS_ID.get())))
+                Ok(Value::Text(s.road.meet(
+                    index,
+                    w,
+                    id != MEET_ID.get(),
+                    id == APPROACH_ID.get(),
+                )))
             });
         }
         if id == END_ID.get() {
@@ -527,7 +545,7 @@ impl Session {
             .id()
             .map(|i| (i, w.can_stop(i), w.parties[i].cargo));
         self.survey.sample(false);
-        self.road.tick(w, &agents, &self.survey);
+        self.road.tick(w, &agents, &self.survey, fraction);
         let mut rows = Vec::with_capacity(w.parties.len());
         for (id, p) in w.parties.iter().enumerate() {
             if self.road.held(id) || w.locked(id) {

@@ -83,9 +83,9 @@ def fixture(kind=0, water=False):
             b"".join(sub(b"BTXT", pack("<IB3x", 3, j)) for j in range(4)),
         )
         nav = mesh(101 - i, cell, points[i * 80 : i * 80 + 80], 100 + i, i, kind, water)
-        ext += rec(b"CELL", cell, sub(b"XCLC", pack("<ii", -14, -14))) + group(
-            cell, 6, group(cell, 9, land + nav)
-        )
+        ext += rec(
+            b"CELL", cell, sub(b"XCLC", pack("<ii", *[(-14, -14), (-18, -20)][i]))
+        ) + group(cell, 6, group(cell, 9, land + nav))
     wrld = rec(b"WRLD", 11, sub(b"EDID", b"WastelandNV\0")) + group(
         11, 1, persistent + group(0, 4, group(0, 5, ext))
     )
@@ -258,9 +258,11 @@ class Graph(unittest.TestCase):
             with zipfile.ZipFile(src, "w") as out:
                 for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
                     root = "NVForever/CodeMods/" + name + "/"
-                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.7.0"')
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.8.0"')
                     out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
-            data = m.binary({1: [(1.0, 2.0, 3.0)]})
+            data = m.payload(
+                dict(grids=[(-18, -20, 102)], lanes={1: [(1.0, 2.0, 3.0)]})
+            )
             m.personalize(src, dest, data)
             with zipfile.ZipFile(src) as a, zipfile.ZipFile(dest) as b:
                 for key in a.namelist():

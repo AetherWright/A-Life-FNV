@@ -14,6 +14,8 @@ mod navigation;
 mod supplies;
 use supplies::Supplies;
 
+// Natural encounters need a visible approach. Explicit tests retain close placement.
+const MIN_START: f32 = 2000.;
 const ROOT: &str = "alife_stop";
 const MERCHANT: u32 = 0x0015_C4DA;
 const GUARD: u32 = 0x000E_D4D1;
@@ -184,6 +186,25 @@ fn spawn_cell(here: Vec3, current: u32, anchor: Vec3) -> Option<u32> {
     if same_grid(here, anchor) {
         return Some(current);
     }
+    // A terrain sample proves the host prepared this grid. Verify world,
+    // master and record type before using the local exterior index.
+    if let Some(local) = crate::routes::grid_cell(
+        survey::bake(),
+        (anchor.x / 4096.).floor() as i16,
+        (anchor.y / 4096.).floor() as i16,
+    ) {
+        if matches!(
+            script::call("GetParentWorldspace", Some(refs::player()), &[]),
+            Ok(Value::Form(WASTELAND_NV))
+        ) && spatial_query::sample_terrain_height(anchor.x, anchor.y).is_some_and(f32::is_finite)
+        {
+            if let Ok(cell) = resolve(local, "CELL") {
+                if cell != current {
+                    return Some(cell);
+                }
+            }
+        }
+    }
     // GetExteriorCell is unavailable to code mods. A nearby static in the
     // same grid square can identify the loaded exterior cell.
     let ids = spatial_query::refs_in_radius(anchor, 1800., &["STAT".into()], 16).ok()?;
@@ -207,8 +228,15 @@ fn spawn_cell(here: Vec3, current: u32, anchor: Vec3) -> Option<u32> {
 }
 
 fn positions(player: Vec3, anchor: Vec3) -> Option<[Vec3; 2]> {
+    // A distant approach may be uphill. Bound the elevation change
+    // against the approach length and still check the local escort slope.
+    let run = (anchor.x - player.x).hypot(anchor.y - player.y);
     let reference = Vec3 {
-        z: player.z,
+        z: if run >= MIN_START && (anchor.z - player.z).abs() < run * 0.35 {
+            anchor.z
+        } else {
+            player.z
+        },
         ..anchor
     };
     let mut trader = ground(reference, anchor.x, anchor.y)?;
@@ -255,10 +283,14 @@ fn approach(here: Vec3, cell: u32, p: Party) -> Option<Vec3> {
         })
 }
 
-fn destination(here: Vec3, start: Vec3, p: Party) -> Option<Vec3> {
+fn destination(here: Vec3, start: Vec3, p: Party, staged: bool) -> Option<Vec3> {
     let [x, y] = p.heading();
     let ahead = ((here.x - start.x) * x + (here.y - start.y) * y).max(0.);
-    for extra in [1500., 1024., 640.] {
+    for extra in if staged {
+        [1500., 1024., 640.]
+    } else {
+        [2800., 2300., 1800.]
+    } {
         let d = ahead + extra;
         let (tx, ty) = (start.x + d * x, start.y + d * y);
         if let Some(z) = spatial_query::sample_terrain_height(tx, ty) {
@@ -341,6 +373,8 @@ struct Stop {
     age: u16,
     corpse_age: u16,
     natural: bool,
+    long_pass: bool,
+    spawn_range: f32,
     pause: u8,
     trader: Member,
     guard: Member,
@@ -689,7 +723,8 @@ impl Stop {
                 }
             } else {
                 self.age = self.age.saturating_add(1);
-                if self.age.is_multiple_of(20) && self.age < 150 {
+                let timeout = if self.long_pass { 320 } else { 150 };
+                if self.age.is_multiple_of(20) && self.age < timeout {
                     if let Some(at) = self.trader.live.and_then(|id| refs::position(id).ok()) {
                         if self.walk.stalled(at) {
                             self.orders.release();
@@ -698,9 +733,9 @@ impl Stop {
                         }
                     }
                 }
-                if self.age >= 150
+                if self.age >= timeout
                     || (self.age > 6
-                        && dist > 900.
+                        && dist > if self.long_pass { 1800. } else { 900. }
                         && self
                             .trader
                             .live
@@ -713,7 +748,8 @@ impl Stop {
         }
         Ok(fighting
             || self.last_enemy.is_some()
-            || (dist <= 4000. && !self.trader.live.is_some_and(refs::is_disabled)))
+            || (dist <= if self.long_pass { 7680. } else { 4000. }
+                && !self.trader.live.is_some_and(refs::is_disabled)))
     }
 }
 
@@ -721,6 +757,7 @@ impl Stop {
 pub(super) struct Roadside {
     templates: std::collections::BTreeMap<Formation, Templates>,
     passing: bool,
+    distant: bool,
     hidden: [bool; 9],
     forms: Resources,
     stop: Option<Stop>,
@@ -761,7 +798,19 @@ impl Roadside {
             let path = if s.walk.bends.is_empty() {
                 String::new()
             } else {
-                format!(" | {} ({} targets)", s.walk.mode, s.walk.bends.len())
+                format!(
+                    " | {} ({} targets) | {} start {:.0}",
+                    s.walk.mode,
+                    s.walk.bends.len(),
+                    if s.natural {
+                        "natural"
+                    } else if s.long_pass {
+                        "approach"
+                    } else {
+                        "staged"
+                    },
+                    s.spawn_range
+                )
             };
             return format!(
                 "{} {mode} {} | {} | {leader} {} escort {}{cargo}{path}",
@@ -786,7 +835,7 @@ impl Roadside {
         self.stop.is_some() || self.request.is_some()
     }
 
-    pub fn meet(&mut self, id: usize, w: &World, passing: bool) -> String {
+    pub fn meet(&mut self, id: usize, w: &World, passing: bool, distant: bool) -> String {
         if self.stop.is_some() || self.request.is_some() {
             return self.status();
         }
@@ -797,6 +846,7 @@ impl Roadside {
             return "Choose an unused caravan (0-5) or use ALife_Pass for patrols (6-8).".into();
         }
         self.passing = passing;
+        self.distant = distant;
         self.cooldown = 0;
         self.request = Some((id, 0));
         self.status()
@@ -993,7 +1043,7 @@ impl Roadside {
         if *hidden
             && (can_stop
                 || refs::position(refs::player())
-                    .is_ok_and(|p| (p.x - pos[0]).hypot(p.y - pos[1]) > 5120.))
+                    .is_ok_and(|p| (p.x - pos[0]).hypot(p.y - pos[1]) > fleet::STREAM_OUT))
         {
             *hidden = false;
         }
@@ -1021,7 +1071,13 @@ impl Roadside {
         }
     }
 
-    pub fn tick(&mut self, w: &mut World, agents: &[traffic::Agent], survey: &survey::Survey) {
+    pub fn tick(
+        &mut self,
+        w: &mut World,
+        agents: &[traffic::Agent],
+        survey: &survey::Survey,
+        fraction: f32,
+    ) {
         if self.end {
             self.reconcile(w);
             self.finish("Stop dismissed");
@@ -1040,8 +1096,20 @@ impl Roadside {
             self.cooldown -= 1;
             return;
         }
-        if let Err(e) = self.try_stop(w, agents, survey) {
-            self.finish(&e);
+        if self.request.is_none() {
+            self.distant = false;
+        }
+        if let Err(e) = self.try_stop(w, agents, survey, fraction) {
+            if self.request.is_none() {
+                // Missing terrain and streamed cells can become available next poll.
+                // No live encounter to clean up and no leg consumed.
+                if self.note != e {
+                    log::write(log::Level::Info, &format!("A-Life {e}"));
+                }
+                self.note = e;
+            } else {
+                self.finish(&e);
+            }
         }
     }
 
@@ -1050,6 +1118,7 @@ impl Roadside {
         w: &mut World,
         agents: &[traffic::Agent],
         survey: &survey::Survey,
+        fraction: f32,
     ) -> Result<()> {
         let online = |a: &traffic::Agent| a.online;
         if self.request.is_none() && !agents.iter().any(online) {
@@ -1071,12 +1140,15 @@ impl Roadside {
                 .ok_or_else(|| format!("Party {id} has no agent. Check ALife_Modules"))?;
             if n == 0 {
                 // Use the real wagon's worldspace filter for an explicit test meeting.
-                let pos = if self.passing {
+                let pos = if self.distant {
+                    navigation::distant(here, cell, w.parties[id], survey.get(w.parties[id]))
+                        .ok_or("No loaded approach 2400-5600 units away. Try mid-road.")?
+                } else if self.passing {
                     approach(here, cell, w.parties[id])
+                        .ok_or("No nearby ground. Try open, level terrain.")?
                 } else {
-                    rendezvous(here)
-                }
-                .ok_or("No nearby ground. Try open, level terrain.")?;
+                    rendezvous(here).ok_or("No nearby ground. Try open, level terrain.")?
+                };
                 a.stage(pos)?;
                 self.request = Some((id, 1));
                 return Ok(());
@@ -1099,7 +1171,9 @@ impl Roadside {
                     script::call("GetParentWorldspace", Some(player), &[]),
                     Ok(Value::Form(WASTELAND_NV))
                 );
-            if (!online(a) && !confirmed) || distance(a.pos, here) > 1500. {
+            if (!online(a) && !confirmed)
+                || distance(a.pos, here) > if self.distant { STREAM_IN } else { 1500. }
+            {
                 return Ok(());
             }
             Some((id, a, a.pos))
@@ -1114,28 +1188,31 @@ impl Roadside {
                     }
                     let p = w.parties[id];
                     let [x, y] = survey
-                        .projection(p, 0.)
+                        .projection(p, fraction)
                         .map(|([x, y, _], _, _)| [x, y])
-                        .unwrap_or_else(|| p.position(0.));
+                        .unwrap_or_else(|| p.position(fraction));
                     // Reject stale snapshots after waiting or a projected route change.
                     if (a.pos.x - x).hypot(a.pos.y - y) > 7200. {
                         return None;
                     }
-                    let anchor = if distance(here, a.pos) < 180. && survey.get(p).is_none() {
-                        approach(here, cell, w.parties[id])?
-                    } else {
-                        a.pos
-                    };
-                    Some((id, a, anchor))
+                    Some((id, a, a.pos))
                 })
-                .min_by(|a, b| distance(here, a.1.pos).total_cmp(&distance(here, b.1.pos)))
+                // Prefer an approaching group still outside the exclusion zone.
+                .min_by(|a, b| {
+                    let da = distance(here, a.1.pos);
+                    let db = distance(here, b.1.pos);
+                    (da < MIN_START)
+                        .cmp(&(db < MIN_START))
+                        .then(da.total_cmp(&db))
+                })
         };
         let Some((id, a, anchor)) = candidate else {
             return Ok(());
         };
         let p = w.parties[id];
+        let long_pass = self.request.is_none() || self.distant;
         let (points, actor_cell, mut walk) = if self.request.is_none() || self.passing {
-            navigation::passage(here, cell, anchor, p, survey.get(p), self.request.is_some())?
+            navigation::passage(here, cell, anchor, p, survey.get(p), !long_pass)?
         } else {
             (
                 positions(here, anchor).ok_or("No safe ground for escort")?,
@@ -1143,6 +1220,13 @@ impl Roadside {
                 navigation::Walk::default(),
             )
         };
+        if long_pass
+            && points
+                .iter()
+                .any(|pos| distance(*pos, here) < MIN_START - 112.)
+        {
+            return Err("Waiting for space on approach".into());
+        }
         if survey.is_baked(p.road) {
             walk.mode = match walk.mode {
                 "recorded" => "baked",
@@ -1171,6 +1255,8 @@ impl Roadside {
             age: 0,
             corpse_age: 0,
             natural: self.request.is_none(),
+            long_pass,
+            spawn_range: distance(points[0], here),
             pause: 0,
             shop: Resources::default(),
             trader,
@@ -1195,7 +1281,7 @@ impl Roadside {
         log::write(
             log::Level::Info,
             &format!(
-                "A-Life stop {id} registered trader {:08X} escort {:08X}",
+                "A-Life stop {id} start {:.0} cell {actor_cell:08X} registered trader {:08X} escort {:08X}",stop.spawn_range,
                 stop.trader.alias, stop.guard.alias
             ),
         );

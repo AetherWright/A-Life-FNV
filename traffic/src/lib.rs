@@ -8,7 +8,8 @@ use nvforever_codemod::{
 use serde::{Deserialize, Serialize};
 
 pub const WORLD: u32 = 0x000D_A726;
-pub const STREAM_IN: f32 = 3200.;
+pub const STREAM_IN: f32 = 6144.;
+pub const STREAM_OUT: f32 = 8192.;
 pub const CORE: &str = "alife-fnv";
 pub const PATROLS: &str = "alife-patrols";
 pub const RAIDERS: &str = "alife-raiders";
@@ -163,7 +164,7 @@ pub fn apply(agents: &[SimAgentSnapshot], request: Request) -> Result<Reply, Str
                         route: route.to_vec(),
                         speed: row.speed,
                         stream_in_radius: STREAM_IN,
-                        stream_out_radius: 5120.,
+                        stream_out_radius: STREAM_OUT,
                         tick_interval_secs: 60.,
                         faction_id: None,
                         actor_form: None,

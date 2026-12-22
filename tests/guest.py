@@ -59,6 +59,8 @@ def update(handle, pos, route, speed, payload, owner=CORE):
 
 
 def script(name, params, result):
+    if name=="ALife_Approach":
+        return 21
     if name == "ALife_Gates":
         return 20
     if name == "ALife_Modules":
@@ -293,7 +295,7 @@ wagon().state = "materialized-online"
 road.visible = False
 tick(18)
 assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
-assert "0.7.0" in status_text() and "trader alias escort alias" in status_text()
+assert "0.8.0" in status_text() and "trader alias escort alias" in status_text()
 assert road.confidence == dict.fromkeys(road.actors, 4)
 guard = next(a for a in road.actors if a != road.trader)
 alias = road.aliases[road.trader]
@@ -455,10 +457,10 @@ assert len(road.actors) == 2
 road.combat.clear()
 tick()
 assert len(agents) == 11 and not road.actors and len(road.resources) == 3
-road.player.x += 6400.
+road.player.x += 9200.
 tick()
 assert len(agents) == 12
-road.player.x -= 6400.
+road.player.x -= 9200.
 assert "already" in meet()
 event("game-loaded")
 assert not road.resources
@@ -538,14 +540,18 @@ tick()
 road.visible = False
 road.buffered = 102
 road.probe = True
-assert getattr(wagon(),"stream-in-radius")==3200.
+road.range=5800.
+assert getattr(wagon(),"stream-in-radius")==6144.
 wagon().state = "materialized-online"
-wagon().pos = record(x=road.player.x,y=road.player.y+2860.,z=8370.)
+wagon().pos = record(x=road.player.x,y=road.player.y+5800.,z=8370.)
 invoke("on-event-v03",Variant("sim-agent-materialized",wagon()))
 event("tick",0.016)
 assert len(road.actors)==2 and len(agents)==11
 tick()
 assert "trader live escort live" in status_text() and "(carried)" in status_text()
+assert "natural start 5800" in status_text()
+assert min(road.starts[i].y-road.player.y for i in road.actors)>5500
+road.range=300.
 assert road.stock[water]==6
 # Native purchases/theft are one-way deductions. Returning goods cannot
 # produce extra strategic stock. Death never unpacks the goods a second time.
@@ -564,6 +570,24 @@ road.buffered=None
 road.probe=False
 road.visible=True
 event("game-loaded")
+
+# Deliberate approach from a neighboring loaded cell. It must not fall
+# back to a nearby spawn or disappear at the old 4000-unit cutoff.
+event("new-game")
+tick()
+road.buffered = 102
+road.range = 5600.
+assert "queued" in invoke("call-function",21,[Variant("int",6)],ctx).payload
+tick()
+patrol=next(a for a in agents.values() if getattr(a,"agent-key")=="mojave-06")
+patrol.state="materialized-online"
+tick(5)
+assert "approach start 5600" in status_text(),status_text()
+assert len(road.actors)==2 and len(agents)==11
+invoke("call-function",10,[],ctx)
+tick()
+road.buffered=None
+road.range=300.
 
 # A worker can acknowledge a staged position while still reporting virtual.
 def stage_patrol():
@@ -855,10 +879,12 @@ agent=next(a for a in agents.values() if getattr(a,"agent-key")=="mojave-01")
 assert abs(agent.pos.x+55296.)<1. and abs(agent.pos.y+100352.)<1.
 assert agent.route[0].y>agent.pos.y
 road.player=record(x=-55296.,y=-100352.,z=8376.)
+road.buffered=102
 agent.state="materialized-online"
 tick(2)
 assert "recorded+mesh (2 targets)" in status_text(),status_text()
-assert road.starts[road.trader].x < road.player.x
+assert road.starts[road.trader].x < road.player.x-3000
+road.buffered=None
 assert road.paths[-1][-1].y > road.player.y
 assert all(q.x<=road.player.x and (q.y==road.player.y or q.x==road.player.x) for q in road.paths[-1])
 event("new-game")
@@ -876,10 +902,12 @@ if "--baked" in sys.argv:
     agent.state="materialized-online"
     tick(2)
     assert not road.actors and "road not loaded" in status_text()
-    road.buffered=102
-    tick(13)
+    # No static references nearby. Resolve the exterior ID from the bake.
+    road.indexed=42
+    tick(2)
     assert "baked+mesh" in status_text(),status_text()
-    road.buffered=None
+    assert "natural start 3400" in status_text()
+    road.indexed=None
     event("new-game")
     tick()
 

@@ -1,18 +1,27 @@
-# A-Life FNV · 0.7.0
+# A-Life FNV · 0.8.0
 
 Three Rust code mods for **NVForever v0.10.1**. Six caravans, three patrols and three raiding parties travel between eight Mojave locations. One caravan or patrol at a time can become a pair of NPCs walking along its current route.
 
 [Implementation plan](docs/PLAN.md) · [Roadside encounters](src/guest/roadside.rs) · [Supplies](src/guest/roadside/supplies.rs) · [Shop deliveries](src/guest/shops.rs) · [Simulation](src/lib.rs) · [Map](src/map.rs)
 
+## Test distant approaches
+
+If upgrading from 0.7.0, replace all three modules together and regenerate the local ZIP with the matching script and template. The road file now includes exterior cell IDs. Old save keys, completed surveys, purchases and delivery settings are unchanged.
+
+1. Stand on a long open stretch midway between Primm and Mojave Outpost with a clear view up the highway. Keep a separate save. Use `ALife_Road 1` to check geometry and `ALife_Track 1` to see which way the NCR caravan is heading.
+2. On an unused leg with no active encounter, run `ALife_Approach 1`. Return to gameplay for a few seconds. The command tests starts from 5,600 down to 2,400 units along the route. A missing loaded cell or insufficient road behind you may prevent staging. The regular `ALife_Pass` remains a close test.
+3. Check `ALife_Status` for `approach start` and a distance. The number measures the leader's requested spawn position relative to the player when the pair was created. The renderer can still draw an actor later. Report that number and when the pair first became visible.
+4. Reload the pre-test save for a natural crossing, or wait for the next leg. Look for `natural start`. Natural encounters share one live slot. A staged test consumes that leg's encounter.
+
 ## Generate routes from FalloutNV.esm
 
-The standard ZIP runs with automatic navigation and saved walks. To customize it, put a clean `ALife-FNV-0.7.0.zip` and [mojave.py](tools/mojave.py) in the same directory. With Python 3.11 or newer, run this there, replacing the path with your own game master.
+The standard ZIP runs with automatic navigation and saved walks. To customize it, put a clean `ALife-FNV-0.8.0.zip` and [mojave.py](tools/mojave.py) in the same directory. With Python 3.11 or newer, run this there, replacing the path with your own game master.
 
 ```sh
-python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.7.0.zip
+python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.8.0.zip
 ```
 
-This only reads your master. It writes a local graph, a compact road file and **`generated/ALife-FNV-0.7.0-local.zip`**. Install that ZIP instead of the template. No Rust, fnvtool or Python packages are needed for this method. Keep the output local. New runs reuse those output names. A zero-lane run produces no new ZIP. Check the printed filename before installing.
+This only reads your master. It writes a local graph, a compact road file and **`generated/ALife-FNV-0.8.0-local.zip`**. Install that ZIP instead of the template. No Rust, fnvtool or Python packages are needed for this method. Keep the output local. New runs reuse those output names. A zero-lane run produces no new ZIP. Check the printed filename before installing.
 
 - `ALife_Road 1` should say **baked** if the Primm–Outpost route was found. A **recorded** walk wins over baked data on that save. Missing lanes use **automatic** navigation. Testing a staged pass too far from a baked route also uses automatic navigation.
 - Check the generator's `stats` and `Missing lanes` lines. A partial bake is allowed. `generated/mojave.json` lists marker coordinates, anchors, nearby edges, the eight hub matches and results for the ten travel lanes. The runtime consumes the ten lanes. Newly discovered markers are candidates for future settlements and jobs.
@@ -20,12 +29,12 @@ This only reads your master. It writes a local graph, a compact road file and **
 
 ### Let caravans cut across gentle terrain
 
-Use the updated script with the same clean 0.7.0 ZIP. The default keeps passing lanes and retries rejected ones. For example, road 8 is Jacobstown–Goodsprings. Each retry prints the measured reason for rejection and the route it tried. `attempts` in the JSON keeps those details.
+Use the updated script with the same clean 0.8.0 ZIP. The default keeps passing lanes and retries rejected ones. For example, road 8 is Jacobstown–Goodsprings. Each retry prints the measured reason for rejection and the route it tried. `attempts` in the JSON keeps those details.
 
 To try the new road preference on **all ten** lanes while keeping the first build, run this separately.
 
 ```sh
-python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.7.0.zip --road-first --out road-test
+python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.8.0.zip --road-first --out road-test
 ```
 
 This gives road paint the strongest preference. A caravan can cross gentle dry ground to rejoin a road further along. The generator rejects off-road faces or transitions steeper than 25 degrees in this mode. That can exclude a lane the original mode accepted. Compare the two runs before installing. The estimated paint percentage measures how much of the navmesh path is on triangles whose centers sampled road textures. It cannot measure pavement built from placed objects, player traffic or actual encounter frequency.
@@ -87,7 +96,7 @@ For the full Outpost–Primm run, start on the road near either town. Enter **`A
 
 ## Test a roadside stop
 
-1. Keep a disposable save from before the meeting. Use `ALife_Status` to verify **0.7.0**.
+1. Keep a disposable save from before the meeting. Use `ALife_Status` to verify **0.8.0**.
 2. Stand outdoors in the Mojave on fairly level open ground. If a party is already present, check its number. Use `ALife_End` and let the game run for a second to clear it. Run `ALife_Meet 0` and close the console to bring in a stationary trader and escort. Each group gets one encounter per road leg. Choose another unused caravan with water if necessary.
 3. Activate the trader. **Trade opens dialogue** with purified water for 10 caps and stimpaks for 35. Buy water and compare your inventory, caps and `ALife_Track 0`. With a six-unit shipment, buying one leaves five for the destination. The direct sale should work even when status reports two aliases. An empty shipment can still sell medical supplies.
 4. Check `ALife_Status`. **carried** means the trader holds the shipment. **manifest** means the live reference is still unknown. **partial** means at least one stack could not be confirmed. Direct purchases work in all three modes. Try the native barter option separately. The engine may filter the goods. Items you sell to temporary NPCs can disappear when the encounter ends.
@@ -130,6 +139,7 @@ NCR patrols draw one supply unit at departure. An empty town leaves its departin
 | `ALife_Road 1` | Check road, stored distance and recording progress. |
 | `ALife_Record 1` | Start recording road 1. Use -1 to finish or -2 to cancel. |
 | `ALife_Meet 0` | Stage a stationary caravan, IDs 0–5. |
+| `ALife_Approach 1` | Test a distant approach on the party's current road, IDs 0–8. |
 | `ALife_Pass 6` | Stage a passing caravan or patrol, IDs 0–8. |
 | `ALife_Talk` | Request the trader dialogue. |
 | `ALife_Buy 0` | Buy one water directly. Use `ALife_Buy 1` for one stimpak. |
@@ -143,10 +153,10 @@ A moving alias may have left its original coordinates. Use the interaction key f
 
 ## Limits of this build
 
-- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.7.0 module and pathing tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
-- Unrecorded journeys use straight lines between cell centers outside encounters. Natural encounters now check for walkers on the next gameplay frame after streaming in at 3,200 units. The old walking cutoff was 1,400. A loaded neighboring cell can host the pair when a nearby static object identifies the correct grid square and world. Terrain, active combat, other encounters and cell availability can delay a swap. Local movement still depends on engine pathfinding.
+- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.8.0 module and pathing tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
+- On roads without a survey or bake, map travel uses straight lines. The engine starts streaming agents at 6,144 units. Natural pairs need safe ground, an available cell and enough approach distance. Late arrivals try to start upstream. The encounter can be skipped if no suitable approach is available. Actual visibility depends on the engine, terrain and settings.
 - Water is strategic cargo. Stimpaks and caps belong to the encounter. A fall in carried water reduces the shipment, including losses to theft or native barter. Depositing extra goods never increases the shipment. A dead trader delivers nothing.
-- A passage lasts up to roughly 75 seconds of active walking checks. Interaction pauses movement for about 12 seconds. Corpses retire after roughly two minutes outside combat, on departure, time jumps or dismissal. A killed trader loses the shipment. Survivor injuries and deaths are not permanent across legs.
+- Natural crossings and distant tests have about 160 seconds of walking checks. Close tests have about 75 seconds. Interaction pauses movement for about 12 seconds. Corpses retire after roughly two minutes outside combat, on departure, time jumps or dismissal. A killed trader loses the shipment. Survivor injuries and deaths are not permanent across legs.
 - Single-player NVForever only. No game assets are included. The original FalloutNV executable and xNVSE cannot load this component.
 
 ## Build and verify
