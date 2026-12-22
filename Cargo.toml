@@ -1,6 +1,6 @@
 [package]
 name = "alife-fnv"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 publish = false
 
@@ -29,3 +29,6 @@ resolver = "2"
 [workspace.dependencies]
 alife-traffic = { path = "traffic" }
 nvforever-codemod = { git = "https://github.com/LootJunkieAzza/NVForever.git", rev = "9380034384a0e8ba3191b77e655a24ff7ac1f167" }
+
+[features]
+debug-proxies = ["alife-traffic/debug-proxies"]

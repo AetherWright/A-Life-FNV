@@ -633,8 +633,8 @@ def personalize(template, dest, lanes):
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.8.0":
-            raise ValueError("use the original 0.8.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.9.0":
+            raise ValueError("use the original 0.9.0 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -655,7 +655,8 @@ def personalize(template, dest, lanes):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("esm", type=Path)
+    parser.add_argument("esm", type=Path, nargs="?")
+    parser.add_argument("--reuse-roads", type=Path, help="reuse a compatible ALR2 roads.bin (0.8.0 or newer) with a new template")
     parser.add_argument("--out", type=Path, default=Path("generated"))
     parser.add_argument(
         "--road-first",
@@ -666,12 +667,44 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.8.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.9.0 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
     )
     args = parser.parse_args()
+    if args.reuse_roads:
+        if args.esm or args.road_first or not args.template:
+            parser.error("--reuse-roads requires --template and cannot be combined with an ESM or --road-first")
+        if args.reuse_roads.stat().st_size > CAPACITY:
+            parser.error("road file exceeds ALR2 capacity")
+        data = args.reuse_roads.read_bytes()
+        if not data.startswith(b"ALR2") or len(data) < 12:
+            parser.error("expected an ALR2 road file from 0.8.0 or newer")
+        cells = u32(data[4:8])
+        offset = 8 + cells * 8
+        if cells > 8192 or data[offset:offset+4] != b"ALR1":
+            parser.error("invalid exterior index")
+        cursor = offset + 4
+        count = 0
+        for _ in LANES:
+            if cursor + 2 > len(data):
+                parser.error("truncated road data")
+            n = unpack_from("<H", data, cursor)[0]
+            if n == 1 or n > 1536:
+                parser.error("invalid lane point count")
+            count += bool(n)
+            cursor += 2 + n * 12
+        if cursor != len(data) or not count:
+            parser.error("invalid or empty lane data")
+        args.out.mkdir(exist_ok=True, parents=True)
+        output = args.out / "ALife-FNV-0.9.0-local.zip"
+        personalize(args.template, output, data)
+        print(f"Reused {count} baked lanes and {cells} indexed cells from {args.reuse_roads}")
+        print(output)
+        return
+    if not args.esm:
+        parser.error("provide FalloutNV.esm or --reuse-roads")
     graph = bake(args.esm, args.road_first)
     args.out.mkdir(exist_ok=True, parents=True)
     (args.out / "mojave.json").write_text(
@@ -696,7 +729,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.8.0-local.zip"
+            output = args.out / "ALife-FNV-0.9.0-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return

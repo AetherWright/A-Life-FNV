@@ -1,11 +1,11 @@
-//! The two helpers only own map agents. Only the original mod may send
+//! The two helpers only own virtual party projections. Only the original mod may send
 //! commands and only for the slots assigned to the compiled package.
 #![cfg(target_arch = "wasm32")]
 use alife_traffic::{self as fleet, Request, CORE, RPC};
 use nvforever_codemod::{
     events, export_codemod_v03,
     types::{Error, ErrorCode},
-    v03::{mod_interop, world_sim, CodeModV03},
+    v03::{mod_interop, CodeModV03},
     Event,
 };
 
@@ -47,7 +47,7 @@ impl CodeModV03 for Worker {
             code: ErrorCode::Failed,
             message,
         };
-        let reply = fleet::apply(&world_sim::list_sim_agents(), request).map_err(failed)?;
+        let reply = fleet::apply(&fleet::snapshots(), request).map_err(failed)?;
         fleet::encode(&reply).map_err(failed)
     }
 }

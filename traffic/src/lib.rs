@@ -1,15 +1,90 @@
 //! The simulation sends road positions to the code mod that owns each group.
-//! Engine handles are always looked up and used inside that owner's store.
+//! Shipping builds store coordinates only; the legacy test feature uses engine handles.
 #![cfg(target_arch = "wasm32")]
+#[cfg(feature = "debug-proxies")]
+use nvforever_codemod::v03::{SimAgentKind, SimAgentSpec, SimAgentState};
 use nvforever_codemod::{
     types::Vec3,
-    v03::{world_sim, SimAgentKind, SimAgentSnapshot, SimAgentSpec, SimAgentState},
+    v03::{world_sim, SimAgentSnapshot},
 };
 use serde::{Deserialize, Serialize};
 
 pub const WORLD: u32 = 0x000D_A726;
 pub const STREAM_IN: f32 = 6144.;
-pub const STREAM_OUT: f32 = 8192.;
+pub const PRELOAD: f32 = if cfg!(feature = "debug-proxies") {
+    STREAM_IN
+} else {
+    STREAM_IN * 1.5
+};
+pub const STREAM_OUT: f32 = if cfg!(feature = "debug-proxies") {
+    8192.
+} else {
+    12288.
+};
+pub const PROJECTION_LABEL: &str = if cfg!(feature = "debug-proxies") {
+    "proxies"
+} else {
+    "virtual parties"
+};
+
+#[cfg(not(feature = "debug-proxies"))]
+thread_local! {
+    static VIRTUAL: std::cell::RefCell<std::collections::BTreeMap<usize, [f32; 3]>> = Default::default();
+}
+
+/// The shipped build never registers a WorldSim object: all kinds are rendered.
+/// The legacy projection implementation is available only for regression tests.
+pub fn snapshots() -> Vec<SimAgentSnapshot> {
+    #[cfg(feature = "debug-proxies")]
+    {
+        world_sim::list_sim_agents()
+    }
+    #[cfg(not(feature = "debug-proxies"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(not(feature = "debug-proxies"))]
+pub fn views(_: &[SimAgentSnapshot]) -> Vec<View> {
+    VIRTUAL.with_borrow(|rows| {
+        rows.iter()
+            .map(|(&id, &pos)| View {
+                id,
+                pos,
+                online: false,
+            })
+            .collect()
+    })
+}
+
+#[cfg(not(feature = "debug-proxies"))]
+pub fn apply(_: &[SimAgentSnapshot], request: Request) -> Result<Reply, String> {
+    let mut reply = Reply::default();
+    match request {
+        Request::List => reply.views = views(&[]),
+        Request::Stage(id, pos) => VIRTUAL.with_borrow_mut(|rows| {
+            let row = rows.get_mut(&id).ok_or("Party projection missing")?;
+            *row = pos;
+            Ok::<_, String>(())
+        })?,
+        Request::Retire(id) => {
+            VIRTUAL
+                .with_borrow_mut(|rows| rows.remove(&id))
+                .ok_or("Party projection missing")?;
+        }
+        Request::Sync { rows, .. } => {
+            reply.active = rows.len();
+            VIRTUAL.with_borrow_mut(|table| {
+                for row in rows {
+                    table.insert(row.id, row.pos);
+                }
+            });
+        }
+    }
+    Ok(reply)
+}
+
 pub const CORE: &str = "alife-fnv";
 pub const PATROLS: &str = "alife-patrols";
 pub const RAIDERS: &str = "alife-raiders";
@@ -91,10 +166,12 @@ impl Request {
     }
 }
 
+#[cfg(feature = "debug-proxies")]
 fn key(id: usize) -> String {
     format!("mojave-{id:02}")
 }
 
+#[cfg(feature = "debug-proxies")]
 pub fn views(agents: &[SimAgentSnapshot]) -> Vec<View> {
     agents
         .iter()
@@ -113,6 +190,8 @@ pub fn views(agents: &[SimAgentSnapshot]) -> Vec<View> {
 }
 
 pub fn clear() {
+    #[cfg(not(feature = "debug-proxies"))]
+    VIRTUAL.with_borrow_mut(|rows| rows.clear());
     for a in world_sim::list_sim_agents() {
         if let Err(e) = world_sim::unregister_sim_agent(a.handle) {
             nvforever_codemod::log::write(nvforever_codemod::log::Level::Warn, &e.message);
@@ -120,6 +199,7 @@ pub fn clear() {
     }
 }
 
+#[cfg(feature = "debug-proxies")]
 pub fn apply(agents: &[SimAgentSnapshot], request: Request) -> Result<Reply, String> {
     let mut reply = Reply::default();
     match request {

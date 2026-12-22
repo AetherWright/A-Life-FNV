@@ -199,6 +199,122 @@ if split:
         result = workers[PATROLS]("on-interop-call", caller, "traffic_v1", body)
         assert result.code == reason
 
+# Run against the shipping build; no simulator handles may be registered.
+# Legacy renderer tests below use an explicitly enabled development feature.
+if "--quiet" in sys.argv:
+    import math
+    ctx = record(calling_ref=None, self_ref=None, unit="console")
+    def cmd(n, arg=None):
+        return invoke("call-function", n, [] if arg is None else [Variant("int",arg)],ctx).payload
+    def tick(n=1):
+        for _ in range(n):
+            event("tick",0.5)
+    def fresh():
+        road.mojave = False
+        road.terrain = None
+        road.buffered = None
+        road.range = 300.
+        road.player = record(x=-71680., y=2048., z=8370.)
+        event("new-game")
+        tick()
+        assert not road.actors and not agents and serial == 0
+        assert "12/12 virtual parties" in cmd(7)
+    fresh()
+    assert "size 4 | capacity 12" in cmd(8,4)
+    assert "size 3 | capacity 0" in cmd(8,6)
+    if split:
+        assert "Patrols 3 virtual" in cmd(19)
+        assert len(json.loads(workers[PATROLS]("on-interop-call", CORE, "traffic_v1", b'"List"'))["views"]) == 3
+
+    # Actual virtual party 0 is at Goodsprings. Approach from outside
+    # legacy 6144 radius, using the real strategic heading and buffered cell.
+    dx, dy = 4 / math.hypot(4,14), -14 / math.hypot(4,14)
+    road.player = record(x=-71680.+9900*dx,y=2048.+9900*dy,z=8370.)
+    road.mojave = True
+    road.terrain = 8364.
+    road.buffered = 102
+    road.range = 9900.
+    tick(2)
+    assert not road.actors
+    road.player = record(x=-71680.+8200*dx,y=2048.+8200*dy,z=8370.)
+    road.range = 8200.
+    tick(3)
+    assert len(road.actors) == 2 and not agents, cmd(7)
+    assert "natural start 8200" in cmd(7), cmd(7)
+    assert "11/12 virtual parties" in cmd(7)
+    assert road.stock[0x151A3] == 6
+    assert min(math.hypot(pos.x-road.player.x,pos.y-road.player.y) for actor,pos in road.starts.items() if actor in road.actors) > 7900
+    tick(4)
+    assert len(road.actors) == 2 # old 7680-unit retention would remove it
+    cmd(10)
+    tick(2)
+    assert not road.actors and not agents
+    assert "12/12 virtual parties" in cmd(7)
+
+    # A large caravan must really have four distinct actors, three follow
+    # orders and a twelve-unit shipment. Injuries to escorts are recognized.
+    fresh()
+    assert "queued" in cmd(9,4)
+    road.mojave = True
+    road.terrain = 8364.
+    tick(5)
+    assert len(road.actors) == 4, cmd(7)
+    assert len(set(road.actors.values())) == 4
+    assert "group 4 (4 alive)" in cmd(7) and "cargo 12 water 5 stims (carried)" in cmd(7), cmd(7)
+    assert "Bought" in cmd(14,0)
+    assert road.stock[0x151A3] == 11 and "cargo 11 water" in cmd(7)
+    assert json.loads(saved["mojave"])["parties"][4]["cargo"] == 11
+    guard = next(actor for actor in road.actors if actor != road.trader)
+    event("hit",record(target=guard, attacker=20, weapon=None, projectile=None, damage=1., body_part=None, critical=False, sneak=False))
+    assert "defense requests 4" in cmd(7), cmd(7)
+    event("death",record(actor=guard,killer=20))
+    assert "group 4 (3 alive)" in cmd(7)
+    cmd(10)
+    tick(2)
+    assert not road.actors and not agents
+
+    # Failure halfway through formation cannot leak references.
+    fresh()
+    assert "queued" in cmd(9,4)
+    road.mojave = True
+    road.terrain = 8364.
+    road.fail = "third"
+    tick(5)
+    assert not road.actors and "guard rejected" in cmd(7),cmd(7)
+    road.fail = None
+
+    # Patrols have no merchant UI; each member receives a single kit,
+    # including escorts. Kits do not regenerate when looted.
+    fresh()
+    assert "queued" in cmd(13,8)
+    road.mojave = True
+    road.terrain = 8364.
+    tick(5)
+    assert len(road.actors) == 4 and "group 4 (4 alive)" in cmd(7),cmd(7)
+    assert all(road.kits[a] == {0x151A3:1,0x15169:1} for a in road.actors)
+    guard = next(iter(road.actors))
+    road.kits[guard][0x15169]=0
+    tick(5)
+    assert road.kits[guard][0x15169]==0
+    assert not any(kind in ("vendor","activator-prompt","dialogue-tree") for kind,_ in road.resources.values())
+    event("game-loaded")
+    assert not road.actors and not agents
+    assert serial == 0
+    if "--baked" in sys.argv:
+        fresh()
+        assert "baked" in cmd(18,1)
+        dx, dy = 7 / math.hypot(7,11), 11 / math.hypot(7,11)
+        road.player = record(x=-83968.+8200*dx,y=-100352.+8200*dy,z=8376.)
+        road.mojave = True
+        road.terrain = 8370.
+        road.buffered = 102
+        road.range = 8200.
+        tick(4)
+        assert len(road.actors) == 2 and "baked" in cmd(7) and "natural start 8200" in cmd(7),cmd(7)
+        assert not agents and serial == 0
+    print(f"Invisible projection smoke test passed. Peak shared fuel = {max(fuel):,}")
+    sys.exit(0)
+
 assert {"sim-agent-materialized", "sim-agent-dematerialized"} <= subscriptions
 event("game-loaded")
 event("tick", 0.5)
@@ -295,7 +411,7 @@ wagon().state = "materialized-online"
 road.visible = False
 tick(18)
 assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
-assert "0.8.0" in status_text() and "trader alias escort alias" in status_text()
+assert "0.9.0" in status_text() and "trader alias escort alias" in status_text()
 assert road.confidence == dict.fromkeys(road.actors, 4)
 guard = next(a for a in road.actors if a != road.trader)
 alias = road.aliases[road.trader]

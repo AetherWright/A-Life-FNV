@@ -38,6 +38,9 @@ pub(super) fn bake() -> &'static [u8] {
 impl Survey {
     pub fn load(&mut self) {
         let lanes = bake();
+        if lanes.is_empty() && !cfg!(feature = "debug-proxies") {
+            log::write(log::Level::Warn, "A-Life: running without a baked Mojave map. Generate the local ZIP using mojave.py on the A-Life FNV GitHub page for better roads and early placement.");
+        }
         for (i, path) in self.paths.iter_mut().enumerate() {
             if let Some(bytes) = storage::get(&key(i)) {
                 *path = Trail::decode(i, &bytes);

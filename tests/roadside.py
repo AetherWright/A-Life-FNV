@@ -26,6 +26,7 @@ class Road:
         self.dead = set()
         self.combat = set()
         self.stock = {}
+        self.kits = {}
         self.bag = {15: 500}
         self.moves = []
         self.paths = []
@@ -69,6 +70,7 @@ class Road:
         if kind == "world-reference":
             del self.actors[value]
             del self.aliases[value]
+            self.kits.pop(value, None)
         elif kind == "runtime-form":
             del self.bases[value]
 
@@ -80,7 +82,7 @@ class Road:
 
     def spawn(self, spec):
         assert spec.base in self.bases and spec.cell == (self.indexed or self.buffered or 101)
-        if self.fail == "guard" and self.actors:
+        if (self.fail == "guard" and self.actors) or (self.fail == "third" and len(self.actors) >= 2):
             return Variant("err", record(code="failed", message="guard rejected"))
         live = 0xFF000000 + self.serial
         self.starts[live] = spec.position
@@ -192,8 +194,8 @@ class Road:
     def count(self, holder, item):
         if holder in self.shelves:
             return self.shelves[holder].get(item,0)
-        assert self.live(holder) in (20, self.trader)
-        return (self.bag if holder == 20 else self.stock).get(item,0)
+        assert self.live(holder) in (20, self.trader) or holder in self.actors
+        return (self.bag if holder == 20 else self.stock if holder == self.trader else self.kits.setdefault(holder, {})).get(item,0)
 
     def add(self, holder, item, n, silent):
         if holder in self.shelves:
@@ -207,7 +209,7 @@ class Road:
             return
         if self.fail == "grant" and item != 15 and holder==20:
             return record(code="failed",message="grant failed")
-        bag = self.bag if holder == 20 else self.stock
+        bag = self.bag if holder == 20 else self.stock if holder == self.trader else self.kits.setdefault(holder, {})
         bag[item] = self.count(holder,item) + n
 
     def remove(self, holder, item, n, silent):

@@ -1,6 +1,7 @@
 use alife_fnv::{
+    cargo_capacity,
     map::{center, ROADS, TOWNS},
-    Role, World, MAX_STEPS, STEPS_PER_DAY,
+    party_size, Role, World, MAX_STEPS, STEPS_PER_DAY,
 };
 
 #[test]
@@ -15,9 +16,30 @@ fn loading_during_catch_up_matches_uninterrupted_play() {
     let mut restored = World::restore(&skipped.snapshot()).unwrap();
     while restored.advance(end) > 0 {}
     assert_eq!(direct, restored);
-    assert_eq!(restored.stats().delivered, 862);
-    assert_eq!(restored.stats().stolen, 264);
-    assert_eq!(restored.stats().repelled, 121);
+    assert_eq!(
+        restored.stats().delivered,
+        if cfg!(feature = "debug-proxies") {
+            862
+        } else {
+            1326
+        }
+    );
+    assert_eq!(
+        restored.stats().stolen,
+        if cfg!(feature = "debug-proxies") {
+            264
+        } else {
+            232
+        }
+    );
+    assert_eq!(
+        restored.stats().repelled,
+        if cfg!(feature = "debug-proxies") {
+            121
+        } else {
+            157
+        }
+    );
 }
 
 #[test]
@@ -36,7 +58,7 @@ fn patrol_turns_raiders_back_and_an_unguarded_caravan_loses_cargo() {
     let before = w.parties()[10].endpoints();
     assert_eq!(w.stats().repelled, 2);
     assert_eq!(before, (2, 3));
-    assert_eq!(w.parties()[2].cargo(), 6);
+    assert_eq!(w.parties()[2].cargo(), cargo_capacity(2));
     w.advance(6);
     assert_eq!(w.parties()[0].cargo(), 3);
     assert_eq!(w.stats().stolen, 3);
@@ -230,4 +252,24 @@ fn outpost_quest_freezes_both_parties_without_catchup() {
     assert!(restored.begin_stop(1));
     assert!(restored.begin_stop(6));
     assert_eq!(restored.parties()[1].cargo(), 6);
+}
+
+#[test]
+fn roster_capacity_is_stable_and_legacy_cargo_is_not_created() {
+    let world = World::new(0);
+    let mut old: serde_json::Value = serde_json::from_slice(&world.snapshot()).unwrap();
+    for id in 0..6 {
+        assert!((2..=4).contains(&party_size(id)));
+        assert_eq!(world.parties()[id].cargo(), cargo_capacity(id));
+        old["parties"][id]["cargo"] = 6.into();
+    }
+    let restored = World::restore(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(restored.parties()[..6].iter().all(|p| p.cargo() == 6));
+    assert_eq!(World::restore(&restored.snapshot()), Some(restored));
+    if !cfg!(feature = "debug-proxies") {
+        assert_eq!(
+            (0..6).map(cargo_capacity).collect::<Vec<_>>(),
+            vec![6, 6, 9, 9, 12, 12]
+        );
+    }
 }

@@ -1,7 +1,9 @@
-//! One strategic clock. Each optional helper owns its own world-sim handles.
+//! One strategic clock. Each optional helper owns its own invisible projections.
 //! Select owners once per load. Never spawn a local copy on a remote error.
 use super::*;
 use alife_traffic::{self as fleet, Projection, Reply, Request, CORE, PATROLS, RAIDERS, RPC};
+#[cfg(not(feature = "debug-proxies"))]
+use nvforever_codemod::refs;
 use nvforever_codemod::v03::{mod_interop, SimAgentSnapshot};
 
 const GROUPS: [&str; 3] = [CORE, PATROLS, RAIDERS];
@@ -23,7 +25,7 @@ impl Agent {
     fn send(&self, request: Request) -> Result<(), String> {
         let reply = match self.helper {
             Some(module) => remote(module, &request)?,
-            None => fleet::apply(&world_sim::list_sim_agents(), request)?,
+            None => fleet::apply(&fleet::snapshots(), request)?,
         };
         reply.error.map_or(Ok(()), Err)
     }
@@ -79,10 +81,18 @@ impl Traffic {
             .filter(|g| g.helper.is_none())
             .map(|g| g.active)
             .sum();
-        let mut parts = vec![format!("Caravans/core {local}/64")];
+        let mut parts = vec![if cfg!(feature = "debug-proxies") {
+            format!("Caravans/core {local}/64")
+        } else {
+            format!("Caravans/core {local} virtual")
+        }];
         for (name, group) in ["Patrols", "Raiders"].into_iter().zip(&self.0[1..]) {
             parts.push(if group.helper.is_some() {
-                format!("{name} {}/64", group.active)
+                if cfg!(feature = "debug-proxies") {
+                    format!("{name} {}/64", group.active)
+                } else {
+                    format!("{name} {} virtual", group.active)
+                }
             } else {
                 format!("{name} in core ({})", group.active)
             });
@@ -104,6 +114,15 @@ impl Traffic {
     pub fn visible(&mut self, local: &[SimAgentSnapshot]) -> Vec<Agent> {
         let mut result = Vec::new();
         let own = fleet::views(local);
+        #[cfg(not(feature = "debug-proxies"))]
+        let player = if matches!(
+            script::call("GetParentWorldspace", Some(refs::player()), &[]),
+            Ok(Value::Form(WASTELAND_NV))
+        ) {
+            refs::position(refs::player()).ok()
+        } else {
+            None
+        };
         for (role, group) in GROUPS.into_iter().zip(&mut self.0).take(2) {
             // Raiders have no live stop yet, so no snapshot transfer is needed.
             let helper = group.helper;
@@ -124,7 +143,18 @@ impl Traffic {
                     result.push(Agent {
                         id: v.id,
                         pos: fleet::point(v.pos),
-                        online: v.online,
+                        online: {
+                            #[cfg(feature = "debug-proxies")]
+                            {
+                                v.online
+                            }
+                            #[cfg(not(feature = "debug-proxies"))]
+                            {
+                                player.is_some_and(|p| {
+                                    (p.x - v.pos[0]).hypot(p.y - v.pos[1]) <= fleet::PRELOAD
+                                })
+                            }
+                        },
                         helper,
                     });
                 }

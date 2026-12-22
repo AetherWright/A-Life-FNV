@@ -22,7 +22,21 @@ struct Retail {
     due: [u8; 4],
     sent: [u64; 4],
 }
-const LOAD: u8 = 6;
+/// Stable procedural slot sizes, reconstructed from identity on old saves.
+/// Neither base forms nor gameplay RNG are required to reproduce the roster.
+pub fn party_size(id: usize) -> usize {
+    if cfg!(feature = "debug-proxies") {
+        return 2;
+    }
+    2 + ((id / 2 + id / 6) % 3)
+}
+pub fn cargo_capacity(id: usize) -> u8 {
+    if id < 6 {
+        (party_size(id) * 3) as u8
+    } else {
+        0
+    }
+}
 // Keep local supplies in town. Only the surplus can be loaded for export.
 const RESERVE: u8 = 16;
 
@@ -135,12 +149,12 @@ impl World {
             risk: [2, 1, 3, 5, 4, 2, 1, 2, 2, 7],
             traffic: [0; ROADS.len()],
             parties: [
-                Party::new(Caravan, 0, false, LOAD),
-                Party::new(Caravan, 1, true, LOAD),
-                Party::new(Caravan, 2, false, LOAD),
-                Party::new(Caravan, 5, true, LOAD),
-                Party::new(Caravan, 7, false, LOAD),
-                Party::new(Caravan, 6, false, LOAD),
+                Party::new(Caravan, 0, false, cargo_capacity(0)),
+                Party::new(Caravan, 1, true, cargo_capacity(1)),
+                Party::new(Caravan, 2, false, cargo_capacity(2)),
+                Party::new(Caravan, 5, true, cargo_capacity(3)),
+                Party::new(Caravan, 7, false, cargo_capacity(4)),
+                Party::new(Caravan, 6, false, cargo_capacity(5)),
                 Party::new(Patrol, 2, false, 0),
                 Party::new(Patrol, 5, false, 0),
                 Party::new(Patrol, 4, false, 0),
@@ -190,14 +204,18 @@ impl World {
                 .iter()
                 .any(|&n| n > DROP_LIMIT || (!w.retail.enabled && n != 0))
             || w.risk.iter().chain(&w.traffic).any(|&v| v > 10)
-            || w.parties.iter().zip(initial.parties).any(|(p, seed)| {
-                p.role != seed.role
-                    || p.road >= ROADS.len()
-                    || p.progress > ROADS[p.road].2
-                    || p.cargo > LOAD
-                    || (p.role != Role::Caravan && p.cargo != 0)
-                    || p.cooldown > 6
-            })
+            || w.parties
+                .iter()
+                .zip(initial.parties)
+                .enumerate()
+                .any(|(id, (p, seed))| {
+                    p.role != seed.role
+                        || p.road >= ROADS.len()
+                        || p.progress > ROADS[p.road].2
+                        || p.cargo > cargo_capacity(id)
+                        || (p.role != Role::Caravan && p.cargo != 0)
+                        || p.cooldown > 6
+                })
         {
             return None;
         }
@@ -341,7 +359,7 @@ impl World {
         match p.role {
             Role::Caravan => {
                 self.visited[id] = false;
-                let amount = available.min(LOAD - p.cargo);
+                let amount = available.min(cargo_capacity(id) - p.cargo);
                 self.stock[town] -= amount;
                 p.cargo += amount;
                 self.traffic[next] = (self.traffic[next] + 3).min(10);

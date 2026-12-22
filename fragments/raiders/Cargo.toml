@@ -1,6 +1,6 @@
 [package]
 name = "alife-raiders"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 publish = false
 
@@ -11,3 +11,6 @@ path = "../worker.rs"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 nvforever-codemod.workspace = true
 alife-traffic.workspace = true
+
+[features]
+debug-proxies = ["alife-traffic/debug-proxies"]

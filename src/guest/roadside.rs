@@ -49,7 +49,7 @@ impl Resources {
 }
 
 struct Templates {
-    bases: [u32; 2],
+    bases: Vec<u32>,
     water: u32,
     stimpak: u32,
 }
@@ -148,17 +148,22 @@ fn define(owned: &mut Resources, formation: Formation) -> Result<Templates> {
         Ok(form.form_id)
     };
     // Retain 0.2.x content keys for saves containing the old bindings.
-    let bases = if formation == Formation::Civilian {
-        [
+    let mut bases = if formation == Formation::Civilian {
+        vec![
             clone(leader, "alife_trader", title)?,
             clone(escort, "alife_escort", second)?,
         ]
     } else {
-        [
+        vec![
             clone(leader, &format!("alife_{key}_lead"), title)?,
             clone(escort, &format!("alife_{key}_wing"), second)?,
         ]
     };
+    if !cfg!(feature = "debug-proxies") {
+        for slot in 2..4 {
+            bases.push(clone(escort, &format!("alife_{key}_wing_{slot}"), second)?);
+        }
+    }
     Ok(Templates {
         bases,
         water,
@@ -245,12 +250,42 @@ fn positions(player: Vec3, anchor: Vec3) -> Option<[Vec3; 2]> {
     }
     for (x, y) in [(104., 0.), (-104., 0.), (0., 104.), (0., -104.)] {
         if let Some(guard) = ground(trader, trader.x + x, trader.y + y) {
-            if (guard.z - trader.z).abs() < 48. && distance(guard, player) > 100. {
+            if (cfg!(feature = "debug-proxies") || same_grid(guard, trader))
+                && (guard.z - trader.z).abs() < 48.
+                && distance(guard, player) > 100.
+            {
                 return Some([trader, guard]);
             }
         }
     }
     None
+}
+
+// Keep extra escorts in the validated exterior cell, with room to walk.
+fn formation_positions(pair: [Vec3; 2], count: usize) -> Option<Vec<Vec3>> {
+    let mut points = pair.to_vec();
+    for radius in [112., 180., 248.] {
+        for step in 0..8 {
+            if points.len() >= count {
+                return Some(points);
+            }
+            let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+            let Some(p) = ground(
+                pair[0],
+                pair[0].x + radius * angle.cos(),
+                pair[0].y + radius * angle.sin(),
+            ) else {
+                continue;
+            };
+            if same_grid(p, pair[0])
+                && (p.z - pair[0].z).abs() < 48.
+                && points.iter().all(|&q| distance(p, q) >= 82.)
+            {
+                points.push(p);
+            }
+        }
+    }
+    (points.len() == count).then_some(points)
 }
 
 fn rendezvous(player: Vec3) -> Option<Vec3> {
@@ -313,6 +348,7 @@ struct Member {
     alias: u32,
     live: Option<u32>,
     dead: bool,
+    kit_loaded: bool,
 }
 
 impl Member {
@@ -335,6 +371,7 @@ impl Member {
             alias: actor.ref_id,
             live: None,
             dead: false,
+            kit_loaded: false,
         })
     }
 
@@ -378,6 +415,8 @@ struct Stop {
     pause: u8,
     trader: Member,
     guard: Member,
+    extras: Vec<Member>,
+    kit: [u32; 2],
     request: Option<bool>,
     last_enemy: Option<u32>,
     defense_age: u8,
@@ -391,6 +430,16 @@ struct Stop {
 }
 
 impl Stop {
+    fn bound(&self) -> bool {
+        self.trader.live.is_some()
+            && self.guard.live.is_some()
+            && self.extras.iter().all(|m| m.live.is_some())
+    }
+
+    fn fighting(&self) -> bool {
+        self.trader.fighting() || self.guard.fighting() || self.extras.iter().any(Member::fighting)
+    }
+
     fn release(&mut self) {
         self.orders.release();
         if let Err(e) = mod_scope::clear_layer(MORALE) {
@@ -430,16 +479,17 @@ impl Stop {
                 }
             };
             self.orders.0.push(order.map_err(message)?);
-            if !self.guard.dead() {
-                self.orders.0.push(
-                    ai_patrols::order_follow(self.guard.alias, self.trader.alias, 112.)
-                        .map_err(message)?,
-                );
+        }
+        for (i, member) in std::iter::once(&self.guard).chain(&self.extras).enumerate() {
+            if member.dead() {
+                continue;
             }
-        } else if !self.guard.dead() {
-            self.orders
-                .0
-                .push(ai_patrols::order_guard(self.guard.alias, self.pos, 128.).map_err(message)?);
+            let order = if self.trader.dead() {
+                ai_patrols::order_guard(member.alias, self.pos, 128.)
+            } else {
+                ai_patrols::order_follow(member.alias, self.trader.alias, 112. + i as f32 * 80.)
+            };
+            self.orders.0.push(order.map_err(message)?);
         }
         Ok(())
     }
@@ -454,8 +504,8 @@ impl Stop {
             weight: 1.,
             mode: BlendMode::Override,
         };
-        for actor in [trader, self.guard.alias] {
-            ai_patrols::set_confidence(&layer, actor, 4).map_err(message)?;
+        for member in [&self.trader, &self.guard].into_iter().chain(&self.extras) {
+            ai_patrols::set_confidence(&layer, member.alias, 4).map_err(message)?;
         }
         self.station()?;
         if !Formation::of(self.id).merchant() {
@@ -517,12 +567,16 @@ impl Stop {
     fn observe(&mut self, id: u32) {
         if self.trader.matches(id)
             || self.guard.matches(id)
-            || (self.trader.live.is_some() && self.guard.live.is_some())
+            || self.extras.iter().any(|m| m.matches(id))
+            || self.bound()
         {
             return;
         }
         let Ok(base) = refs::base(id) else { return };
-        for member in [&mut self.trader, &mut self.guard] {
+        for member in [&mut self.trader, &mut self.guard]
+            .into_iter()
+            .chain(&mut self.extras)
+        {
             if member.base == base && member.live.is_none() && !refs::is_disabled(id) {
                 member.live = Some(id);
                 log::write(
@@ -534,7 +588,7 @@ impl Stop {
     }
 
     fn scan(&mut self) {
-        if self.trader.live.is_some() && self.guard.live.is_some() {
+        if self.bound() {
             return;
         }
         if self.scan_delay > 0 {
@@ -551,7 +605,7 @@ impl Stop {
                     self.observe(id);
                 }
             }
-            if self.trader.live.is_some() && self.guard.live.is_some() {
+            if self.bound() {
                 return;
             }
         }
@@ -561,7 +615,7 @@ impl Stop {
             }
         }
         // A created reference may be visible before it is classified as an actor.
-        if self.trader.live.is_none() || self.guard.live.is_none() {
+        if !self.bound() {
             if let Ok(ids) = spatial_query::refs_in_radius(self.pos, 384., &[], 32) {
                 for id in ids {
                     self.observe(id);
@@ -603,6 +657,7 @@ impl Stop {
         }
         if self.trader.fighting()
             || self.guard.fighting()
+            || self.extras.iter().any(Member::fighting)
             || actors::in_combat(refs::player())
             || self.last_enemy.is_some()
         {
@@ -651,6 +706,23 @@ impl Stop {
     }
 
     fn reconcile(&mut self, w: &mut World) {
+        // Each patrol member carries personal supplies, not export cargo.
+        // Attempt a kit once per actor; never refill after combat or looting.
+        if !cfg!(feature = "debug-proxies") && !Formation::of(self.id).merchant() {
+            for member in [&mut self.trader, &mut self.guard]
+                .into_iter()
+                .chain(&mut self.extras)
+            {
+                if let Some(id) = member.live.filter(|&id| !refs::is_disabled(id)) {
+                    if !member.kit_loaded && !member.dead() {
+                        member.kit_loaded = true;
+                        for item in self.kit {
+                            let _ = inventory::add(id, item, 1, true);
+                        }
+                    }
+                }
+            }
+        }
         if self.trader.dead() {
             self.close_shop();
             w.remaining_shipment(self.id, 0);
@@ -685,10 +757,10 @@ impl Stop {
             };
             log::write(log::Level::Info, &self.feedback);
         }
-        if !dist.is_finite() || dist > 8192. {
+        if !dist.is_finite() || dist > fleet::STREAM_OUT {
             return Ok(false);
         }
-        let fighting = self.trader.fighting() || self.guard.fighting();
+        let fighting = self.fighting();
         if let Some(enemy) = self.last_enemy {
             self.defense_age = self.defense_age.saturating_add(1);
             let gone = actors::is_dead(enemy)
@@ -723,7 +795,15 @@ impl Stop {
                 }
             } else {
                 self.age = self.age.saturating_add(1);
-                let timeout = if self.long_pass { 320 } else { 150 };
+                let timeout = if self.long_pass {
+                    if cfg!(feature = "debug-proxies") {
+                        320
+                    } else {
+                        480
+                    }
+                } else {
+                    150
+                };
                 if self.age.is_multiple_of(20) && self.age < timeout {
                     if let Some(at) = self.trader.live.and_then(|id| refs::position(id).ok()) {
                         if self.walk.stalled(at) {
@@ -748,7 +828,12 @@ impl Stop {
         }
         Ok(fighting
             || self.last_enemy.is_some()
-            || (dist <= if self.long_pass { 7680. } else { 4000. }
+            || (dist
+                <= if self.long_pass {
+                    fleet::STREAM_OUT - 512.
+                } else {
+                    4000.
+                }
                 && !self.trader.live.is_some_and(refs::is_disabled)))
     }
 }
@@ -763,6 +848,7 @@ pub(super) struct Roadside {
     stop: Option<Stop>,
     request: Option<(usize, u8)>,
     cooldown: u8,
+    failed_candidate: Option<usize>,
     note: String,
     end: bool,
 }
@@ -819,7 +905,19 @@ impl Roadside {
                 s.feedback,
                 s.trader.state(),
                 s.guard.state()
-            );
+            ) + &if cfg!(feature = "debug-proxies") {
+                String::new()
+            } else {
+                format!(
+                    " | group {} ({} alive)",
+                    2 + s.extras.len(),
+                    [&s.trader, &s.guard]
+                        .into_iter()
+                        .chain(&s.extras)
+                        .filter(|m| !m.dead())
+                        .count()
+                )
+            };
         }
         if let Some((id, _)) = self.request {
             return format!("meeting {id} queued");
@@ -916,8 +1014,11 @@ impl Roadside {
                 s.close_shop();
                 s.feedback = "leader dead".into();
             }
-        } else if s.guard.matches(target) {
-            s.guard.dead |= fatal;
+        } else if let Some(member) = std::iter::once(&mut s.guard)
+            .chain(&mut s.extras)
+            .find(|m| m.matches(target))
+        {
+            member.dead |= fatal;
         } else {
             return;
         }
@@ -928,6 +1029,7 @@ impl Roadside {
         s.observe(enemy);
         if s.trader.matches(enemy)
             || s.guard.matches(enemy)
+            || s.extras.iter().any(|m| m.matches(enemy))
             || s.last_enemy == Some(enemy)
             || actors::is_dead(enemy)
         {
@@ -944,7 +1046,7 @@ impl Roadside {
         s.request = None;
         s.orders.release();
         let mut accepted = 0;
-        for member in [&s.trader, &s.guard] {
+        for member in [&s.trader, &s.guard].into_iter().chain(&s.extras) {
             if member.dead() || member.live.is_some_and(refs::is_disabled) {
                 continue;
             }
@@ -1125,12 +1227,24 @@ impl Roadside {
             return Ok(());
         }
         let player = refs::player();
+        if !cfg!(feature = "debug-proxies")
+            && !matches!(
+                script::call("GetParentWorldspace", Some(player), &[]),
+                Ok(Value::Form(WASTELAND_NV))
+            )
+        {
+            return if self.request.is_some() {
+                Err("A roadside encounter requires the Mojave exterior".into())
+            } else {
+                Ok(())
+            };
+        }
         if actors::in_combat(player) {
             return Ok(());
         }
         let here = refs::position(player).map_err(message)?;
         let cell = refs::cell(player).map_err(message)?;
-        let candidate = if let Some((id, n)) = self.request {
+        let candidates = if let Some((id, n)) = self.request {
             if !w.can_stop(id) {
                 return Err(format!("Party {id} already stopped or arrived"));
             }
@@ -1139,10 +1253,10 @@ impl Roadside {
                 .find(|a| a.id == id)
                 .ok_or_else(|| format!("Party {id} has no agent. Check ALife_Modules"))?;
             if n == 0 {
-                // Use the real wagon's worldspace filter for an explicit test meeting.
+                // Stage only this party; the next poll verifies its position and world.
                 let pos = if self.distant {
                     navigation::distant(here, cell, w.parties[id], survey.get(w.parties[id]))
-                        .ok_or("No loaded approach 2400-5600 units away. Try mid-road.")?
+                        .ok_or("No loaded distant approach. Try mid-road.")?
                 } else if self.passing {
                     approach(here, cell, w.parties[id])
                         .ok_or("No nearby ground. Try open, level terrain.")?
@@ -1176,14 +1290,16 @@ impl Roadside {
             {
                 return Ok(());
             }
-            Some((id, a, a.pos))
+            vec![(id, a, a.pos)]
         } else {
-            agents
+            let mut candidates: Vec<_> = agents
                 .iter()
                 .filter(|a| online(a))
                 .filter_map(|a| {
                     let id = a.id;
-                    if !w.can_stop(id) || distance(a.pos, here) > STREAM_IN + 256. {
+                    if !w.can_stop(id)
+                        || (a.pos.x - here.x).hypot(a.pos.y - here.y) > STREAM_IN + 256.
+                    {
                         return None;
                     }
                     let p = w.parties[id];
@@ -1192,23 +1308,56 @@ impl Roadside {
                         .map(|([x, y, _], _, _)| [x, y])
                         .unwrap_or_else(|| p.position(fraction));
                     // Reject stale snapshots after waiting or a projected route change.
-                    if (a.pos.x - x).hypot(a.pos.y - y) > 7200. {
+                    if (a.pos.x - x).hypot(a.pos.y - y)
+                        > if cfg!(feature = "debug-proxies") {
+                            7200.
+                        } else {
+                            1500.
+                        }
+                    {
                         return None;
                     }
                     Some((id, a, a.pos))
                 })
-                // Prefer an approaching group still outside the exclusion zone.
-                .min_by(|a, b| {
-                    let da = distance(here, a.1.pos);
-                    let db = distance(here, b.1.pos);
-                    (da < MIN_START)
-                        .cmp(&(db < MIN_START))
-                        .then(da.total_cmp(&db))
-                })
+                .collect();
+            // Prefer the closest party that's still outside the exclusion zone.
+            candidates.sort_by(|a, b| {
+                let da = distance(here, a.1.pos);
+                let db = distance(here, b.1.pos);
+                (da < MIN_START)
+                    .cmp(&(db < MIN_START))
+                    .then(da.total_cmp(&db))
+            });
+            candidates
         };
-        let Some((id, a, anchor)) = candidate else {
+        // One expensive promotion per poll. If a road cell or path isn't
+        // ready, rotate to the next eligible party before retrying.
+        let next = if self.request.is_none() && !cfg!(feature = "debug-proxies") {
+            self.failed_candidate
+                .and_then(|id| candidates.iter().position(|a| a.0 == id))
+                .map_or(0, |i| (i + 1) % candidates.len())
+        } else {
+            0
+        };
+        let Some(&(id, a, anchor)) = candidates.get(next) else {
             return Ok(());
         };
+        let result = self.promote(w, survey, here, cell, id, a, anchor);
+        self.failed_candidate = result.is_err().then_some(id);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn promote(
+        &mut self,
+        w: &mut World,
+        survey: &survey::Survey,
+        here: Vec3,
+        cell: u32,
+        id: usize,
+        a: &traffic::Agent,
+        anchor: Vec3,
+    ) -> Result<()> {
         let p = w.parties[id];
         let long_pass = self.request.is_none() || self.distant;
         let (points, actor_cell, mut walk) = if self.request.is_none() || self.passing {
@@ -1241,11 +1390,27 @@ impl Roadside {
             self.forms.0.append(&mut resources.0);
             slot.insert(t);
         }
+        let points = formation_positions(points, party_size(id))
+            .ok_or("Waiting for space for full group")?;
+        if long_pass
+            && points
+                .iter()
+                .any(|pos| distance(*pos, here) < MIN_START - 112.)
+        {
+            return Err("Waiting for space for full approach".into());
+        }
         let t = &self.templates[&formation];
         let mut owned = Resources::default();
         let trader = Member::spawn(&mut owned, t.bases[0], actor_cell, points[0])?;
         let guard = Member::spawn(&mut owned, t.bases[1], actor_cell, points[1])
             .inspect_err(|_| owned.release())?;
+        let mut extras = Vec::new();
+        for (i, &position) in points.iter().enumerate().skip(2) {
+            extras.push(
+                Member::spawn(&mut owned, t.bases[i], actor_cell, position)
+                    .inspect_err(|_| owned.release())?,
+            );
+        }
         let mut stop = Stop {
             id,
             cell,
@@ -1261,6 +1426,8 @@ impl Roadside {
             shop: Resources::default(),
             trader,
             guard,
+            extras,
+            kit: [t.water, t.stimpak],
             request: None,
             last_enemy: None,
             defense_age: 0,

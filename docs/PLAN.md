@@ -199,3 +199,9 @@ Use a disposable save for the revised 0.5.0 encounter and delivery tests in the 
 | Reload and disable | Check the registry for stale handles, duplicate script functions and orphan meshes. |
 
 The automated tests exercise native simulation and Wasm callbacks with synthetic imports. They do not exercise the live renderer, actual pathfinding, game save serialization or NPC creation.
+
+## 0.9.0 invisible virtual traffic and roster sizes
+
+WorldSim draws every materialized kind, even custom squads; there is no documented render-off flag in v0.10.1. The shipped implementation now keeps coordinate-only virtual projections in each owning module, preserving core authority, the interop boundary and owner fallback. It never registers a world-sim object. Legacy handles are cleared on load. Core evaluates horizontal proximity in WastelandNV at 1.5 × the former 6144-unit streaming threshold, retries safe formation placement and pathing on ordinary polls, and rotates failed candidates to keep engine work bounded. Full actor creation is transactional; leader, guards, orders, confidence and stock are cleaned together if a step fails.
+
+Stable procedural slot sizes range from 2 to 4; caravan capacity is three water units per member, with medical assortment based on actual cargo. Faction patrols use separate private clones and one-use individual kits. Cargo from pre-0.9 saves stays unchanged until the next loading opportunity. Maintain the single local live slot for now, then expand to a capped pool once the engine supports reliable actor identity and streaming lifecycle. Keep the offline graph and hand-recorded routes for eventual player-run trading networks. Next steps: persistent identities and casualties, dynamic graph selection by faction, multi-item manifests, verified barter/merchant container transactions, and unload-aware live group resumption.

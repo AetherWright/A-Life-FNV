@@ -4,14 +4,14 @@ mod shops;
 mod survey;
 mod traffic;
 use super::*;
-use alife_traffic::{self as fleet, STREAM_IN, WORLD as WASTELAND_NV};
+use alife_traffic::{self as fleet, PRELOAD as STREAM_IN, WORLD as WASTELAND_NV};
 use nvforever_codemod::{
     events, export_codemod_v03, game_time, log, script, storage,
     types::Vec3,
     v02::{
         events_v02, spatial_query, DialogueChoiceEvent, DialogueResponse, EventKindV02, EventV02,
     },
-    v03::{events_v03, world_sim, CodeModV03, EventKindV03, EventV03},
+    v03::{events_v03, CodeModV03, EventKindV03, EventV03},
     CallCtx, Event, Value,
 };
 use std::cell::{Cell, RefCell};
@@ -426,9 +426,9 @@ impl CodeModV03 for Mojave {
                 let (from,to) = p.endpoints();
                 let i = index.unwrap();
                 let supply = if w.locked(i) {" | locked by vMojave"} else if (6..8).contains(&i) && w.short[i-6] { " | short of supplies" } else { "" };
-                Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{} | road {}",
+                Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{} | road {} | size {} | capacity {}",
                     Formation::of(i).label(), p.role, TOWNS[from].0, TOWNS[to].0, p.progress, ROADS[p.road].2,
-                    p.cargo,w.risk[p.road],w.stock[to],CAP,p.road)))
+                    p.cargo,w.risk[p.road],w.stock[to],CAP,p.road,party_size(i),cargo_capacity(i))))
             });
         }
         Ok(Value::Text(SESSION.with_borrow(Session::status)))
@@ -452,11 +452,12 @@ impl Session {
             .into();
         };
         format!(
-            "A-Life {} | {} | {}/{} proxies | step {} | delivered {} | stolen {} | repelled {}",
+            "A-Life {} | {} | {}/{} {} | step {} | delivered {} | stolen {} | repelled {}",
             env!("CARGO_PKG_VERSION"),
             self.road.status(),
             self.active,
             w.parties.len(),
+            fleet::PROJECTION_LABEL,
             w.cursor,
             w.stats.delivered,
             w.stats.stolen,
@@ -533,7 +534,7 @@ impl Session {
         self.elapsed = 0.0;
         let fraction = (time - w.cursor as f64).clamp(0.0, 1.0) as f32;
         let scale = game_time::time_scale();
-        let local = world_sim::list_sim_agents();
+        let local = fleet::snapshots();
         let agents = self.traffic.visible(&local);
         for a in agents.iter().filter(|a| w.locked(a.id)) {
             if let Err(e) = a.retire() {

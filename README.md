@@ -1,27 +1,49 @@
-# A-Life FNV · 0.8.0
+# A-Life FNV · 0.9.0
 
-Three Rust code mods for **NVForever v0.10.1**. Six caravans, three patrols and three raiding parties travel between eight Mojave locations. One caravan or patrol at a time can become a pair of NPCs walking along its current route.
+Three Rust code mods for **NVForever v0.10.1**. Six caravans, three patrols and three raiding parties travel between eight Mojave locations. One caravan or patrol at a time can become a group of two to four NPCs walking along its current route.
 
 [Implementation plan](docs/PLAN.md) · [Roadside encounters](src/guest/roadside.rs) · [Supplies](src/guest/roadside/supplies.rs) · [Shop deliveries](src/guest/shops.rs) · [Simulation](src/lib.rs) · [Map](src/map.rs)
 
 ## Test distant approaches
 
-If upgrading from 0.7.0, replace all three modules together and regenerate the local ZIP with the matching script and template. The road file now includes exterior cell IDs. Old save keys, completed surveys, purchases and delivery settings are unchanged.
+If upgrading from 0.8.0, replace all three modules together using the new template. The ALR2 map format is unchanged: you can reuse your previous `roads.bin` without parsing the ESM again. Old save keys, survey routes, purchases, and delivery settings are unchanged. Existing cargo is not magically increased on upgrade; larger caravans load up to their new capacity on departure.
+
+**No more rendered placeholders.** The shipping build stores party coordinates in memory, with the same modular ownership protocol. It does not register WorldSim caravans or squads, which always have a rendered wagon/capsule in NVForever v0.10.1. It begins checking terrain, the exterior cell, and the walking route at 9,216 units (1.5 × 6,144), with an extended 12,288-unit retention radius. These distances are A-Life thresholds, not changes to the game's streaming settings; unavailable cells or unsafe paths delay spawning. Stand along an actual road to compare the natural start distance with the earlier version.
 
 1. Stand on a long open stretch midway between Primm and Mojave Outpost with a clear view up the highway. Keep a separate save. Use `ALife_Road 1` to check geometry and `ALife_Track 1` to see which way the NCR caravan is heading.
-2. On an unused leg with no active encounter, run `ALife_Approach 1`. Return to gameplay for a few seconds. The command tests starts from 5,600 down to 2,400 units along the route. A missing loaded cell or insufficient road behind you may prevent staging. The regular `ALife_Pass` remains a close test.
-3. Check `ALife_Status` for `approach start` and a distance. The number measures the leader's requested spawn position relative to the player when the pair was created. The renderer can still draw an actor later. Report that number and when the pair first became visible.
+2. On an unused leg with no active encounter, run `ALife_Approach 1`. Return to gameplay for a few seconds. The command tests starts from 8,400 down to 2,400 units along the route. A missing loaded cell or insufficient road behind you may prevent staging. The regular `ALife_Pass` remains a close test.
+3. Check `ALife_Status` for `approach start` and a distance. The number measures the leader's requested spawn position relative to the player when the group was created. The renderer can still draw an actor later. Report that number and when the group first became visible.
 4. Reload the pre-test save for a natural crossing, or wait for the next leg. Look for `natural start`. Natural encounters share one live slot. A staged test consumes that leg's encounter.
+
+## Procedural party roster
+
+| Group | Actual members | Water shipment capacity |
+| --- | ---: | ---: |
+| Caravans 0–1 | 2 | 6 |
+| Caravans 2–3 | 3 | 9 |
+| Caravans 4–5 | 4 | 12 |
+| NCR patrols 6–7 | 3 | — |
+| Legion patrol 8 | 4 | — |
+
+Sizes derive deterministically from party identity; subsequent legs keep the same roster size. A generated formation uses unique private clones of the resolved faction templates, so guard matching and follow/combat orders work independently. Larger escorts use separate follow distances. A patrol receives one water and one stimpak per member as personal kit on its first observed actor binding. Neither personal supplies nor extra escorts add trade cargo. The trader still owns the water shipment and a small medical assortment. Full barter inventory, faction-based dynamic routes, live raiders, and persistent casualties remain future work.
 
 ## Generate routes from FalloutNV.esm
 
-The standard ZIP runs with automatic navigation and saved walks. To customize it, put a clean `ALife-FNV-0.8.0.zip` and [mojave.py](tools/mojave.py) in the same directory. With Python 3.11 or newer, run this there, replacing the path with your own game master.
+If you already baked with 0.8.0, reuse the result from the same game master:
 
 ```sh
-python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.8.0.zip
+python3 mojave.py --reuse-roads road-test/roads.bin --template ALife-FNV-0.9.0.zip --out traffic-test
 ```
 
-This only reads your master. It writes a local graph, a compact road file and **`generated/ALife-FNV-0.8.0-local.zip`**. Install that ZIP instead of the template. No Rust, fnvtool or Python packages are needed for this method. Keep the output local. New runs reuse those output names. A zero-lane run produces no new ZIP. Check the printed filename before installing.
+Install the generated local ZIP in `traffic-test`. Otherwise bake from the ESM as below. A mod without any baked lanes logs a warning at save load.
+
+The standard ZIP runs with automatic navigation and saved walks. To customize it, put a clean `ALife-FNV-0.9.0.zip` and [mojave.py](tools/mojave.py) in the same directory. With Python 3.11 or newer, run this there, replacing the path with your own game master.
+
+```sh
+python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.9.0.zip
+```
+
+This only reads your master. It writes a local graph, a compact road file and **`generated/ALife-FNV-0.9.0-local.zip`**. Install that ZIP instead of the template. No Rust, fnvtool or Python packages are needed for this method. Keep the output local. New runs reuse those output names. A zero-lane run produces no new ZIP. Check the printed filename before installing.
 
 - `ALife_Road 1` should say **baked** if the Primm–Outpost route was found. A **recorded** walk wins over baked data on that save. Missing lanes use **automatic** navigation. Testing a staged pass too far from a baked route also uses automatic navigation.
 - Check the generator's `stats` and `Missing lanes` lines. A partial bake is allowed. `generated/mojave.json` lists marker coordinates, anchors, nearby edges, the eight hub matches and results for the ten travel lanes. The runtime consumes the ten lanes. Newly discovered markers are candidates for future settlements and jobs.
@@ -29,12 +51,12 @@ This only reads your master. It writes a local graph, a compact road file and **
 
 ### Let caravans cut across gentle terrain
 
-Use the updated script with the same clean 0.8.0 ZIP. The default keeps passing lanes and retries rejected ones. For example, road 8 is Jacobstown–Goodsprings. Each retry prints the measured reason for rejection and the route it tried. `attempts` in the JSON keeps those details.
+Use the updated script with the clean 0.9.0 ZIP. The default keeps passing lanes and retries rejected ones. For example, road 8 is Jacobstown–Goodsprings. Each retry prints the measured reason for rejection and the route it tried. `attempts` in the JSON keeps those details.
 
 To try the new road preference on **all ten** lanes while keeping the first build, run this separately.
 
 ```sh
-python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.8.0.zip --road-first --out road-test
+python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.9.0.zip --road-first --out road-test
 ```
 
 This gives road paint the strongest preference. A caravan can cross gentle dry ground to rejoin a road further along. The generator rejects off-road faces or transitions steeper than 25 degrees in this mode. That can exclude a lane the original mode accepted. Compare the two runs before installing. The estimated paint percentage measures how much of the navmesh path is on triangles whose centers sampled road textures. It cannot measure pavement built from placed objects, player traffic or actual encounter frequency.
@@ -43,17 +65,17 @@ This gives road paint the strongest preference. A caravan can cross gentle dry g
 
 Replace the earlier build and keep a separate test save. For MO2, install the ZIP with its three folders under `NVForever/CodeMods/`. For manual installation, copy those three folders into the **lowercase** `codemods/` directory in your NVForever home. Each folder should contain one manifest and one Wasm file. Use one installation method.
 
-Enable all three in NVForever and review the permissions. New mods start disabled. Restart the game after changing the set of modules. Load the save, close the console for a couple of seconds and run **`ALife_Modules`**. With no encounter active and enough free slots, expect `Caravans/core 6/64 | Patrols 3/64 | Raiders 3/64`.
+Enable all three in NVForever and review the permissions. New mods start disabled. Restart the game after changing the set of modules. Load the save, close the console for a couple of seconds and run **`ALife_Modules`**. With no encounter active, expect `Caravans/core 6 virtual | Patrols 3 virtual | Raiders 3 virtual`.
 
 | Folder | Responsibilities | Permissions to check |
 | --- | --- | --- |
 | `alife-fnv` | Caravans, simulation, saves, roads, commands, live NPCs and deliveries | Adds `interop.call` |
-| `alife-patrols` | Owns the three military map agents | `events`, `world.sim`, `interop.export` |
-| `alife-raiders` | Owns the three off-screen raider agents | `events`, `world.sim`, `interop.export` |
+| `alife-patrols` | Owns the three military projections | `events`, `world.sim`, `interop.export` |
+| `alife-raiders` | Owns the three off-screen raider projections | `events`, `world.sim`, `interop.export` |
 
-Both helpers require this exact version of the core. If one is missing at load, the core takes its parties and reports “in core”. If an active helper stops responding, the core reports the error and keeps that role assigned to the helper to avoid duplicates. The simulation keeps running. The numbers count successful agent updates, excluding any group currently walking in person. NVForever shares a limit of 256 agents across all mods.
+Both helpers require this exact version of the core. If one is missing at load, the core takes its parties and reports “in core”. If an active helper stops responding, the core reports the error and keeps that role assigned to the helper to avoid duplicates. The simulation keeps running. The numbers count successful virtual updates, excluding groups currently walking in person. No WorldSim agent slots are consumed; the existing permission is retained to clean up old projections during migration and for developer regression builds.
 
-**Patrol test.** On an unused leg outdoors, run `ALife_Pass 6` and resume play. Once both soldiers start walking, expect `Patrols 2/64`. Use `ALife_End`, resume and check that the count returns to three. Try `ALife_Track 9` for a raiding party. Save and reload, then check a known recording with `ALife_Road 1` if you surveyed Primm–Outpost. Completed roads and shipments use the same save keys as 0.5.0.
+**Patrol test.** On an unused leg outdoors, run `ALife_Pass 6` and resume play. Once the soldiers start walking, expect `Patrols 2 virtual`. Use `ALife_End`, resume and check that the count returns to three. Try `ALife_Track 9` for a raiding party. Save and reload, then check a known recording with `ALife_Road 1` if you surveyed Primm–Outpost. Completed roads and shipments use the same save keys as 0.5.0.
 
 ## Test quest gates
 
@@ -65,7 +87,7 @@ Use `ALife_Gates` to inspect the stage, `ALife_Track 6` for the patrol and `ALif
 
 Check `ALife_Status` after returning to gameplay. Roads without a survey or a baked lane use automatic navigation.
 
-**Quick check.** Stand near a bend along the Mojave Outpost–Primm highway. Use `ALife_Track 1` to check the NCR supply caravan's direction, then `ALife_Pass 1`. Resume gameplay. Use `ALife_Status` when the pair appears. Watch the leader take the bend, trade partway through and let the escort catch up. A group can meet you once per leg. For a natural pass, leave the party unstaged.
+**Quick check.** Stand near a bend along the Mojave Outpost–Primm highway. Use `ALife_Track 1` to check the NCR supply caravan's direction, then `ALife_Pass 1`. Resume gameplay. Use `ALife_Status` when the group appears. Watch the leader take the bend, trade partway through and let the escorts catch up. A group can meet you once per leg. For a natural pass, leave the party unstaged.
 
 | Walking status | How the mod chose the path |
 | --- | --- |
@@ -79,7 +101,7 @@ The `+mesh` suffix indicates that the host supplied navigation points. An explic
 
 ### Teach the map a road
 
-For the full Outpost–Primm run, start on the road near either town. Enter **`ALife_Record 1`** and walk or run the route you want the parties to use. Check `ALife_Road 1` along the way. At the other end use **`ALife_Record -1`**, check for “Survey complete” and save the game. Every party using road 1 now shares the recorded geometry in either direction. Active pairs keep their current short walk. Travel time, shipments and encounter limits stay the same.
+For the full Outpost–Primm run, start on the road near either town. Enter **`ALife_Record 1`** and walk or run the route you want the parties to use. Check `ALife_Road 1` along the way. At the other end use **`ALife_Record -1`**, check for “Survey complete” and save the game. Every party using road 1 now shares the recorded geometry in either direction. Active groups keep their current short walk. Travel time, shipments and encounter limits stay the same.
 
 - Start and finish within 7,200 horizontal units of each town's simulation center. Stand on the intended route when starting and finishing. Recorded endpoints on different roads may be separated within a town.
 - Use `ALife_Record -2` to cancel. Waiting, fast travel, leaving the Mojave, gaps over 1,250 units or reloading can discard an unfinished recording. Previous completed roads survive. To replace a road, record it again and finish successfully.
@@ -96,7 +118,7 @@ For the full Outpost–Primm run, start on the road near either town. Enter **`A
 
 ## Test a roadside stop
 
-1. Keep a disposable save from before the meeting. Use `ALife_Status` to verify **0.8.0**.
+1. Keep a disposable save from before the meeting. Use `ALife_Status` to verify **0.9.0**.
 2. Stand outdoors in the Mojave on fairly level open ground. If a party is already present, check its number. Use `ALife_End` and let the game run for a second to clear it. Run `ALife_Meet 0` and close the console to bring in a stationary trader and escort. Each group gets one encounter per road leg. Choose another unused caravan with water if necessary.
 3. Activate the trader. **Trade opens dialogue** with purified water for 10 caps and stimpaks for 35. Buy water and compare your inventory, caps and `ALife_Track 0`. With a six-unit shipment, buying one leaves five for the destination. The direct sale should work even when status reports two aliases. An empty shipment can still sell medical supplies.
 4. Check `ALife_Status`. **carried** means the trader holds the shipment. **manifest** means the live reference is still unknown. **partial** means at least one stack could not be confirmed. Direct purchases work in all three modes. Try the native barter option separately. The engine may filter the goods. Items you sell to temporary NPCs can disappear when the encounter ends.
@@ -153,10 +175,10 @@ A moving alias may have left its original coordinates. Use the interaction key f
 
 ## Limits of this build
 
-- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.8.0 module and pathing tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
-- On roads without a survey or bake, map travel uses straight lines. The engine starts streaming agents at 6,144 units. Natural pairs need safe ground, an available cell and enough approach distance. Late arrivals try to start upstream. The encounter can be skipped if no suitable approach is available. Actual visibility depends on the engine, terrain and settings.
+- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.9.0 module and pathing tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
+- On roads without a survey or bake, map travel uses straight lines. A-Life attempts NPC placement at 9,216 units. Natural groups need safe ground, an available cell and enough approach distance. No placeholder is drawn while waiting. Late arrivals try to start upstream. The encounter can be skipped if no suitable approach is available. Actual visibility depends on the engine, terrain and settings.
 - Water is strategic cargo. Stimpaks and caps belong to the encounter. A fall in carried water reduces the shipment, including losses to theft or native barter. Depositing extra goods never increases the shipment. A dead trader delivers nothing.
-- Natural crossings and distant tests have about 160 seconds of walking checks. Close tests have about 75 seconds. Interaction pauses movement for about 12 seconds. Corpses retire after roughly two minutes outside combat, on departure, time jumps or dismissal. A killed trader loses the shipment. Survivor injuries and deaths are not permanent across legs.
+- Natural crossings and distant tests have about 240 seconds of walking checks. Close tests have about 75 seconds. Interaction pauses movement for about 12 seconds. Corpses retire after roughly two minutes outside combat, on departure, time jumps or dismissal. A killed trader loses the shipment. Survivor injuries and deaths are not permanent across legs.
 - Single-player NVForever only. No game assets are included. The original FalloutNV executable and xNVSE cannot load this component.
 
 ## Build and verify
@@ -179,11 +201,11 @@ For an optional integration test of the compiled component, run the following in
 
 ```sh
 python -m pip install wasmtime==51.0.0
-python tests/guest.py
-python tests/guest.py --split
+python tests/guest.py --quiet
+python tests/guest.py --quiet --split
 ```
 
-The first run tests the standalone core. The second runs all three Wasm components in separate stores with synthetic NVForever imports and checks ownership, patrol handoff, interrupted calls and fallback. The quota, invalid-save, timeout and rejected setup messages are intentional. It exercises the actual Wasm exports and console functions, but cannot check visuals, engine scheduling or real save files.
+The first run tests the standalone core. The second runs all three Wasm components in separate stores with synthetic NVForever imports and checks ownership, patrol handoff, interrupted calls and fallback. The rejected setup messages are intentional. These tests assert zero registered proxies, a natural handoff at 8,200 units, four-member combat and cargo accounting, and patrol kit allocation. To run the older WorldSim/alias/quest/survey regression suite, compile all packages with `cargo build --workspace --release --target wasm32-wasip2 --features debug-proxies`, copy the three resulting components into the corresponding mod.wasm paths in a temporary test directory, then run the guest harness there without `--quiet`. That feature deliberately reproduces legacy proxy rendering and two-member groups; never distribute those components. It exercises the actual Wasm exports and console functions, but cannot check visuals, engine scheduling or real save files.
 
 ## Baseline
 
@@ -191,7 +213,7 @@ From a fresh simulation at day zero, the deterministic seven-day run gives these
 
 | Day | Delivered | Stolen | Repelled |
 | ---: | ---: | ---: | ---: |
-| 1 | 141 | 27 | 15 |
-| 7 | 862 | 264 | 121 |
+| 1 | 232 | 41 | 22 |
+| 7 | 1326 | 232 | 157 |
 
-The day-seven simulation snapshot is 1,302 bytes. Each completed survey adds a separate save key of up to 18,432 bytes. The test suite also checks a full year of daily save round trips. In-game runs starting at a different point in the hourly supply cycle can diverge.
+The day-seven simulation snapshot is 1,299 bytes. Each completed survey adds a separate save key of up to 18,432 bytes. The test suite also checks a full year of daily save round trips. In-game runs starting at a different point in the hourly supply cycle can diverge.

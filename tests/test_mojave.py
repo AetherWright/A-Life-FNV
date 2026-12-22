@@ -258,7 +258,7 @@ class Graph(unittest.TestCase):
             with zipfile.ZipFile(src, "w") as out:
                 for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
                     root = "NVForever/CodeMods/" + name + "/"
-                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.8.0"')
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.9.0"')
                     out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
             data = m.payload(
                 dict(grids=[(-18, -20, 102)], lanes={1: [(1.0, 2.0, 3.0)]})

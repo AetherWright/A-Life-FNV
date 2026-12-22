@@ -161,31 +161,35 @@ fn nearby(here: Vec3, p: Party) -> Option<Trail> {
 pub(super) fn distant(here: Vec3, cell: u32, p: Party, line: Option<&Trail>) -> Option<Vec3> {
     let [dx, dy] = p.heading();
     let closest = line.map(|l| l.closest(xyz(here)));
-    [5600., 4800., 4000., 3200., 2400.]
-        .into_iter()
-        .find_map(|d| {
-            let start = if let (Some(l), Some(at)) = (line, closest) {
-                if distance(here, vec3(l.at(at))) > 1100. {
-                    return None;
-                }
-                let off = at + if p.reverse { d } else { -d };
-                if !(0. ..=l.length()).contains(&off) {
-                    return None;
-                }
-                vec3(l.at(off))
-            } else {
-                let x = here.x - d * dx;
-                let y = here.y - d * dy;
-                let z = spatial_query::sample_terrain_height(x, y)? + 6.;
-                Vec3 { x, y, z }
-            };
-            if !(2400. ..=STREAM_IN).contains(&distance(start, here)) {
+    (if cfg!(feature = "debug-proxies") {
+        vec![5600., 4800., 4000., 3200., 2400.]
+    } else {
+        vec![8400., 7200., 6400., 5600., 4800., 4000., 3200., 2400.]
+    })
+    .into_iter()
+    .find_map(|d| {
+        let start = if let (Some(l), Some(at)) = (line, closest) {
+            if distance(here, vec3(l.at(at))) > 1100. {
                 return None;
             }
-            let pair = positions(here, start)?;
-            spawn_cell(here, cell, pair[0])?;
-            Some(start)
-        })
+            let off = at + if p.reverse { d } else { -d };
+            if !(0. ..=l.length()).contains(&off) {
+                return None;
+            }
+            vec3(l.at(off))
+        } else {
+            let x = here.x - d * dx;
+            let y = here.y - d * dy;
+            let z = spatial_query::sample_terrain_height(x, y)? + 6.;
+            Vec3 { x, y, z }
+        };
+        if !(2400. ..=STREAM_IN).contains(&distance(start, here)) {
+            return None;
+        }
+        let pair = positions(here, start)?;
+        spawn_cell(here, cell, pair[0])?;
+        Some(start)
+    })
 }
 
 fn window(
@@ -218,7 +222,14 @@ fn window(
     let (exit, cap) = if staged {
         (1500., 4900.)
     } else {
-        (2800., 9400.)
+        (
+            2800.,
+            if cfg!(feature = "debug-proxies") {
+                9400.
+            } else {
+                12500.
+            },
+        )
     };
     let end =
         (start + dir * ((closest - start) * dir + exit).clamp(800., cap)).clamp(0., line.length());
@@ -374,7 +385,13 @@ pub(super) fn passage(
                 pair[0] = start;
                 pair[1].z += dz;
             }
-            if points.len() > 56 {
+            if points.len()
+                > if cfg!(feature = "debug-proxies") {
+                    56
+                } else {
+                    96
+                }
+            {
                 return Err("Road section too dense".into());
             }
             let mut route = vec![pair[0]];
