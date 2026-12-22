@@ -319,3 +319,32 @@ fn live_arrival_once_and_dwell_persist_without_live_actors() {
     assert_ne!(w.parties()[0], arrived);
     assert!(!w.can_stop(0));
 }
+
+#[test]
+fn merchant_manifest_survives_saves_but_not_destruction() {
+    use alife_fnv::warehouse::{MerchantStock, MAX_COUNT};
+    let mut world = World::new(0);
+    let old = world.snapshot();
+    assert!(World::restore(&old).unwrap().merchant_stock(0).is_none());
+    let stock = MerchantStock {
+        caps: 42,
+        water_extra: 2,
+        goods: [(123, 17)].into(),
+    };
+    assert!(world.set_merchant_stock(0, stock.clone()));
+    assert!(!world.set_merchant_stock(6, stock.clone()));
+    assert!(!world.set_merchant_stock(
+        0,
+        MerchantStock {
+            caps: MAX_COUNT + 1,
+            ..stock.clone()
+        }
+    ));
+    let mut restored = World::restore(&world.snapshot()).unwrap();
+    assert_eq!(restored.merchant_stock(0), Some(&stock));
+    restored.destroy_party(0, 1);
+    assert!(restored.merchant_stock(0).is_none());
+    assert!(!restored.set_merchant_stock(0, stock));
+    restored.advance(1);
+    assert!(restored.merchant_stock(0).is_none());
+}

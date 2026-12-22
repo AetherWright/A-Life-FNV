@@ -1,6 +1,6 @@
 id = "alife-raiders"
 name = "A-Life FNV | Raiders"
-version = "0.11.0"
+version = "0.12.0"
 api = "0.3"
 runtime = "wasm"
 component = "mod.wasm"
@@ -11,4 +11,4 @@ permissions = ["events", "world.sim", "interop.export"]
 function-prefix = "ALifeRaiders_"
 
 [dependencies]
-alife-fnv = "=0.11.0"
+alife-fnv = "=0.12.0"

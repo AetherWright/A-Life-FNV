@@ -51,7 +51,8 @@ FORM_ROLES = (
     ("ammo_556", b"AMMO", ("ammo556mm",), 0),
     ("outpost_quest", b"QUST", ("vmojave",), 0),
 )
-FORM_TAGS = {r[1] for r in FORM_ROLES}
+ITEM_TAGS = {b'ALCH': 1, b'AMMO': 2, b'MISC': 3}
+FORM_TAGS = {r[1] for r in FORM_ROLES} | set(ITEM_TAGS)
 
 
 def catalog_forms(found):
@@ -623,7 +624,92 @@ def bake(path, road_first=False):
         lanes=lanes,
         missing=missing,
         attempts=attempts,
+        atlas=atlas(marks, snaps, edges, hubs, lanes, attempts, forms),
     )
+
+
+def path_profile(points):
+    """Measured geometry, not estimated gameplay or faction danger."""
+    length = ascent = descent = maxgrade = 0.0
+    for a, b in zip(points, points[1:]):
+        dz = b[2] - a[2]
+        length += dist(a, b)
+        ascent += max(0, dz)
+        descent += max(0, -dz)
+        maxgrade = max(maxgrade, abs(dz) / max(1, hypot(b[0]-a[0], b[1]-a[1])))
+    return dict(length=round(length), ascent=round(ascent), descent=round(descent),
+                grade=min(65535, round(maxgrade*1000)))
+
+
+def atlas(marks, snaps, edges, hubs, lanes, attempts, forms):
+    """Offline marker graph, network catchments, road profiles and item identity.
+    The graph is sparse: no invented bridge between disconnected components."""
+    fids = sorted(i for i in snaps if 0 < i <= 0xffffff and 0 < marks[i]["cell"] <= 0xffffff)
+    if len(fids) > 512:
+        raise ValueError("atlas exceeds 512 reachable marker nodes")
+    indexes = {fid: i for i, fid in enumerate(fids)}
+    adj = [[] for _ in fids]
+    links = []
+    for e in sorted(edges, key=lambda e: (e["a"], e["b"])):
+        if e["a"] not in indexes or e["b"] not in indexes:
+            continue
+        a, b = indexes[e["a"]], indexes[e["b"]]
+        length = max(1, round(e["length"]))
+        if a == b:
+            continue
+        links.append((a, b, length))
+        adj[a].append((b,length)); adj[b].append((a,length))
+    if len(links) > 4096:
+        raise ValueError("atlas exceeds 4096 connections")
+    # Multi-source graph distance from actual matched hub markers. A missing
+    # hub marker is not silently treated as a reachable place.
+    best, queue = {}, []
+    for hub, row in enumerate(hubs):
+        if row["marker"] in indexes:
+            a = indexes[row["marker"]]
+            if a not in best or (0,hub) < best[a]:
+                best[a] = (0,hub); heappush(queue,(0,hub,a))
+    while queue:
+        d,h,a = heappop(queue)
+        if best[a] != (d,h):
+            continue
+        for b,w in adj[a]:
+            v = (d+w,h)
+            if b not in best or v < best[b]:
+                best[b] = v; heappush(queue,(v[0],v[1],b))
+    nodes = []
+    for i,fid in enumerate(fids):
+        m = marks[fid]
+        distance, hub = best.get(i,(0,255))
+        nodes.append(dict(id=fid, cell=m["cell"], name=m["name"], icon=m["type"],
+                          xyz=m["anchor"], hub=hub, hub_distance=distance,
+                          degree=len(adj[i])))
+    profiles = {}
+    for i,line in lanes.items():
+        profiles[i] = path_profile(line)
+        profiles[i]["paint"] = max(0,min(100,round(attempts[i][-1].get("paint_pct",0))))
+    # Stable local IDs only; live flag/price checks remain authoritative.
+    items = [(fid,ITEM_TAGS[tag]) for fid,(tag,_) in sorted(forms.items()) if tag in ITEM_TAGS]
+    if len(items) > 8192:
+        raise ValueError("atlas exceeds 8192 item IDs")
+    return dict(version=1, nodes=nodes, edges=links, profiles=profiles, items=items)
+
+
+def atlas_payload(a):
+    nodes, edges, profiles, items = a["nodes"], a["edges"], a["profiles"], a["items"]
+    body = bytearray(pack("<BHHHB", 1,len(nodes),len(edges),len(items),len(profiles)))
+    for n in nodes:
+        # Cap the UTF-8 byte count, preserving a whole codepoint.
+        label = n["name"].encode("utf8")[:64].decode("utf8","ignore").encode("utf8")
+        body.extend(pack("<IIfffBBIB",n["id"],n["cell"],*n["xyz"],n["icon"],n["hub"],n["hub_distance"],len(label)))
+        body.extend(label)
+    for a,b,length in edges:
+        body.extend(pack("<HHI",a,b,length))
+    for fid,kind in items:
+        body.extend(pack("<IB",fid,kind))
+    for i,r in sorted(profiles.items()):
+        body.extend(pack("<BIIIHB",int(i),r["length"],r["ascent"],r["descent"],r["grade"],r["paint"]))
+    return b"AIDX" + pack("<I",len(body)) + body
 
 
 def binary(lanes):
@@ -646,11 +732,11 @@ def payload(graph):
         b"ALR2"
         + pack("<I", len(grids))
         + b"".join(pack("<hhI", *row) for row in grids)
-        + binary(graph["lanes"]) + trailer
+        + binary(graph["lanes"]) + trailer + (atlas_payload(graph["atlas"]) if "atlas" in graph else b"")
     )
 
 
-CAPACITY = 184344 + 8 + 8192 * 8 + 128
+CAPACITY = 184344 + 8 + 8192 * 8 + 128 + 131072
 SLOT = b"ALIFE-ROADS-V2!!" + bytes([254]) * (4 + CAPACITY)
 
 
@@ -675,8 +761,8 @@ def personalize(template, dest, lanes):
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.11.0":
-            raise ValueError("use the original 0.11.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.12.0":
+            raise ValueError("use the original 0.12.0 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -709,7 +795,7 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.11.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.12.0 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
@@ -738,16 +824,20 @@ def main():
             count += bool(n)
             cursor += 2 + n * 12
         trailer = data[cursor:]
-        if trailer:
-            if len(trailer) < 5 or trailer[:4] != b"AFID" or len(trailer) != 5+trailer[4]*5:
+        if trailer.startswith(b"AFID"):
+            if len(trailer)<5 or len(trailer)<5+trailer[4]*5:
                 parser.error("invalid form catalog")
-            forms = list(iter_unpack("<BI", trailer[5:]))
-            if len(forms) > len(FORM_ROLES) or len({slot for slot,_ in forms}) != len(forms) or any(slot >= len(FORM_ROLES) or not 0 < fid <= 0xFFFFFF for slot,fid in forms):
+            end=5+trailer[4]*5
+            forms=list(iter_unpack("<BI",trailer[5:end]))
+            if len(forms)>len(FORM_ROLES) or len({slot for slot,_ in forms})!=len(forms) or any(slot>=len(FORM_ROLES) or not 0<fid<=0xffffff for slot,fid in forms):
                 parser.error("invalid form catalog entry")
+            trailer=trailer[end:]
+        if trailer and (len(trailer)<9 or trailer[:4]!=b"AIDX" or u32(trailer[4:8])!=len(trailer)-8 or trailer[8]!=1):
+            parser.error("invalid atlas extension")
         if cursor > len(data) or not count:
             parser.error("invalid or empty lane data")
         args.out.mkdir(exist_ok=True, parents=True)
-        output = args.out / "ALife-FNV-0.11.0-local.zip"
+        output = args.out / "ALife-FNV-0.12.0-local.zip"
         personalize(args.template, output, data)
         print(f"Reused {count} baked lanes and {cells} indexed cells from {args.reuse_roads}")
         print(output)
@@ -779,7 +869,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.11.0-local.zip"
+            output = args.out / "ALife-FNV-0.12.0-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return

@@ -13,6 +13,7 @@ use nvforever_codemod::{
 mod market;
 mod navigation;
 mod supplies;
+mod warehouse;
 use supplies::Supplies;
 
 // Natural encounters need a visible approach. Explicit tests retain close placement.
@@ -450,6 +451,7 @@ struct Stop {
     supplies: Supplies,
     market: Option<market::Market>,
     trade_faulted: bool,
+    restore_stock: Option<crate::warehouse::MerchantStock>,
     activated: bool,
 }
 
@@ -567,8 +569,16 @@ impl Stop {
         self.shop.0.push(
             rpg_economy::register_vendor(&VendorSpec {
                 npc: trader,
-                stock,
-                caps: 150 + u32::from(self.supplies.water) * 25,
+                stock: if self.restore_stock.is_some() {
+                    vec![]
+                } else {
+                    stock
+                },
+                caps: if self.restore_stock.is_some() {
+                    0
+                } else {
+                    150 + u32::from(self.supplies.water) * 25
+                },
                 restock_hours: 0.,
             })
             .map_err(message)?,
@@ -689,6 +699,9 @@ impl Stop {
     }
 
     fn available(&self, dist: f32) -> Result<()> {
+        if self.restore_stock.is_some() {
+            return Err("Waiting for persistent inventory to bind".into());
+        }
         if self.trade_faulted {
             return Err(
                 "Trade disabled following an inventory error. Reload the test save.".into(),
@@ -789,6 +802,8 @@ impl Stop {
             self.close_market();
             return;
         }
+        let settle =
+            e.kind == nvforever_codemod::v03::UiMenuEventKind::Clicked && e.widget_id == "exchange";
         self.reconcile(w);
         if let Some(m) = self.market.as_mut() {
             let stay = m.event(e);
@@ -798,6 +813,9 @@ impl Stop {
             }
         }
         self.reconcile(w);
+        if settle {
+            self.capture_stock(w);
+        }
     }
 
     fn close_shop(&mut self) {
@@ -805,7 +823,7 @@ impl Stop {
         self.shop.release();
         self.request = None;
         self.activated = false;
-        if Formation::of(self.id).merchant() {
+        if Formation::of(self.id).merchant() && self.restore_stock.is_none() {
             if let Some(id) = self.trader.live {
                 self.supplies.unpack(id);
             }
@@ -838,10 +856,50 @@ impl Stop {
             }
         } else if Formation::of(self.id).merchant() {
             if let Some(id) = self.trader.live.filter(|&id| !refs::is_disabled(id)) {
-                self.supplies.load(id);
+                let first = !self.supplies.bound();
+                if let Some(stock) = self.restore_stock.as_ref() {
+                    if !self.trade_faulted {
+                        match warehouse::restore(id, self.kit[0], self.supplies.water, stock) {
+                            Ok(()) => {
+                                self.supplies.adopt(id);
+                                self.restore_stock = None;
+                            }
+                            Err(e) => {
+                                self.trade_faulted = true;
+                                log::write(log::Level::Error, &e);
+                            }
+                        }
+                    }
+                } else {
+                    self.supplies.load(id);
+                }
                 self.supplies.sync();
+                if first && self.supplies.bound() {
+                    self.capture_stock(w);
+                }
             }
             w.remaining_shipment(self.id, self.supplies.water);
+        }
+    }
+
+    fn capture_stock(&mut self, w: &mut World) {
+        if cfg!(feature = "debug-proxies")
+            || !Formation::of(self.id).merchant()
+            || self.trader.dead()
+            || self.restore_stock.is_some()
+            || !self.supplies.bound()
+        {
+            return;
+        }
+        if let Some(id) = self.trader.live.filter(|&id| !refs::is_disabled(id)) {
+            if let Some(stock) = warehouse::capture(id, self.kit[0], self.supplies.water) {
+                w.set_merchant_stock(self.id, stock);
+            } else {
+                log::write(
+                    log::Level::Warn,
+                    "A-Life failed to checkpoint merchant inventory; retaining prior manifest",
+                );
+            }
         }
     }
 
@@ -852,12 +910,18 @@ impl Stop {
             .and_then(|_| self.supplies.buy(product));
         self.feedback = result.unwrap_or_else(|why| why);
         self.reconcile(w);
+        self.capture_stock(w);
         self.feedback.clone()
     }
 
     fn check(&mut self, w: &mut World, survey: &survey::Survey) -> Result<bool> {
         self.scan();
         self.reconcile(w);
+        if self.restore_stock.is_some() && self.trade_faulted {
+            return Err(
+                "Merchant stock could not be restored; caravan retired with saved manifest".into(),
+            );
+        }
         let dist = self.range();
         if let Some(talk) = self.request.take() {
             self.feedback = match self.interact(talk, dist, w) {
@@ -1233,6 +1297,7 @@ impl Lane {
     pub fn reconcile(&mut self, w: &mut World) {
         if let Some(s) = &mut self.stop {
             s.reconcile(w);
+            s.capture_stock(w);
         }
     }
 
@@ -1455,6 +1520,9 @@ impl Lane {
         }
         if let Some(s) = &mut self.stop {
             let result = s.check(w, survey);
+            if !matches!(result, Ok(true)) {
+                s.capture_stock(w);
+            }
             match result {
                 Ok(true) => (),
                 Ok(false) => self.finish("Caravan returned to its route"),
@@ -1715,6 +1783,11 @@ impl Lane {
             activated: false,
             market: None,
             trade_faulted: false,
+            restore_stock: if cfg!(feature = "debug-proxies") {
+                None
+            } else {
+                w.merchant_stock(id).cloned()
+            },
         };
         if let Err(e) = stop.register(t, w).and_then(|()| a.retire()) {
             stop.release();

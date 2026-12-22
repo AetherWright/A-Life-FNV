@@ -118,6 +118,17 @@ class Graph(unittest.TestCase):
         self.assertEqual(unpack_from("<H", data, 6)[0], len(g["lanes"][1]))
         self.assertEqual(unpack_from("<fff", data, 8), (-55296, -55296, 8376))
 
+    def test_atlas(self):
+        a = self.graph(fixture())["atlas"]
+        self.assertEqual([n["id"] for n in a["nodes"]], [1, 2, 4, 5])
+        self.assertEqual(a["nodes"][2]["hub"], 1)
+        self.assertGreater(a["nodes"][2]["hub_distance"], 0)
+        self.assertEqual(a["profiles"][1]["paint"], 100)
+        self.assertEqual(a["profiles"][1]["ascent"], 0)
+        disconnected = self.graph(fixture(water=True))["atlas"]
+        node = next(n for n in disconnected["nodes"] if n["id"] == 4)
+        self.assertEqual((node["hub"], node["degree"]), (255, 0))
+
     def test_no_shortcuts(self):
         for data in [fixture(1), fixture(3), fixture(water=True)]:
             self.assertEqual(self.graph(data)["missing"][1], "disconnected")
@@ -257,13 +268,17 @@ class Graph(unittest.TestCase):
         data += group(b"ALCH",0,rec(b"ALCH",0x151A3,sub(b"EDID",b"Water\0")))
         # An unrelated record with the right name but wrong type cannot match.
         data += group(b"QUST",0,rec(b"QUST",902,sub(b"EDID",b"LvlLegionRaiderMelee\0")))
+        data += group(b"MISC", 0, rec(b"MISC", 701, sub(b"EDID", b"ScrapMetal\0")))
+        data += group(b"AMMO", 0, rec(b"AMMO", 305, sub(b"EDID", b"Ammo9mm\0")))
         g = self.graph(data)
+        self.assertEqual(g["atlas"]["items"], [(305, 2), (701, 3), (0x151A3, 1)])
         self.assertEqual(g["forms"][0]["id"],0x15C4DA)
         self.assertEqual(g["forms"][2]["id"],0x151A3)
         self.assertEqual(g["forms"][5]["id"],901)
         self.assertNotIn(7,g["forms"])
         payload = m.payload(g)
-        self.assertIn(b"AFID\x03",payload)
+        self.assertIn(b"AFID\x04",payload)
+        self.assertIn(b"AIDX", payload)
 
     def test_template(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -272,7 +287,7 @@ class Graph(unittest.TestCase):
             with zipfile.ZipFile(src, "w") as out:
                 for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
                     root = "NVForever/CodeMods/" + name + "/"
-                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.11.0"')
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.12.0"')
                     out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
             with zipfile.ZipFile(src, "a") as out:
                 out.writestr("NVForever/CodeMods/alife-fnv/config.toml", "[debug_markers]\ntype=\"bool\"\ndefault=false")

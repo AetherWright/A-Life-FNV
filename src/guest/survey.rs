@@ -35,6 +35,13 @@ pub(super) fn bake() -> &'static [u8] {
     data[20..].get(..len).unwrap_or_default()
 }
 
+pub(super) fn atlas() -> Option<&'static crate::atlas::Atlas> {
+    static ATLAS: std::sync::OnceLock<Option<crate::atlas::Atlas>> = std::sync::OnceLock::new();
+    ATLAS
+        .get_or_init(|| crate::atlas::Atlas::from_bake(bake()))
+        .as_ref()
+}
+
 impl Survey {
     pub fn load(&mut self) {
         let lanes = bake();
@@ -127,8 +134,23 @@ impl Survey {
             .as_ref()
             .map(|(road, points)| format!("recording road {road}, {} points", points.len()))
             .unwrap_or_else(|| self.note.clone());
+        let profile = if self.baked[i] {
+            atlas()
+                .and_then(|a| a.profiles[i])
+                .map_or(String::new(), |p| {
+                    format!(
+                        " | mapped climb {} / descent {} | max grade {:.1}% | road paint {}%",
+                        p.ascent,
+                        p.descent,
+                        p.grade_permille as f32 / 10.,
+                        p.painted_percent
+                    )
+                })
+        } else {
+            String::new()
+        };
         format!(
-            "Road {i} {} - {} | {mode} | {state}",
+            "Road {i} {} - {} | {mode} | {state}{profile}",
             TOWNS[a].0, TOWNS[b].0
         )
     }

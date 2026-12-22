@@ -102,6 +102,20 @@ impl Supplies {
         self.pay_carrier();
     }
 
+    pub fn adopt(&mut self, id: u32) {
+        self.carrier = Some(id);
+        let water = inventory::count(id, self.items[0]).max(0);
+        let stims = inventory::count(id, self.items[1]).max(0);
+        self.water = self.water.min(water.min(255) as u8);
+        self.stims = stims.min(255) as u8;
+        self.observed = [Some(water), Some(stims)];
+        self.pay_carrier();
+    }
+
+    pub fn bound(&self) -> bool {
+        self.carrier.is_some()
+    }
+
     fn pay_carrier(&mut self) {
         if let Some(id) = self.carrier {
             if self.receipts > 0 {

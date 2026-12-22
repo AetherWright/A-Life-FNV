@@ -1,7 +1,9 @@
 //! Deterministic strategic simulation. Only the Wasm adapter calls NVForever.
+pub mod atlas;
 pub mod map;
 pub mod routes;
 pub mod trade;
+pub mod warehouse;
 pub use map::Formation;
 use map::{center, ROADS, TOWNS};
 use serde::{Deserialize, Serialize};
@@ -124,6 +126,8 @@ pub struct World {
     traffic: [u8; ROADS.len()],
     parties: [Party; 12],
     stats: Stats,
+    #[serde(default, skip_serializing_if = "no_merchant_stock")]
+    merchant_stock: [Option<warehouse::MerchantStock>; 6],
     // A single roadside stop per caravan leg. Older saves have none.
     #[serde(default)]
     visited: [bool; 6],
@@ -142,6 +146,10 @@ pub struct World {
     // Recompute from the loaded quest before advancing. Never persist quest state.
     #[serde(skip)]
     outpost_locked: bool,
+}
+
+fn no_merchant_stock(values: &[Option<warehouse::MerchantStock>; 6]) -> bool {
+    values.iter().all(Option::is_none)
 }
 
 fn no_replacements(values: &[u64; 9]) -> bool {
@@ -172,6 +180,7 @@ impl World {
                 Party::new(Raider, 4, false, 0),
             ],
             stats: Stats::default(),
+            merchant_stock: std::array::from_fn(|_| None),
             visited: [false; 6],
             patrol_seen: [false; 3],
             replacement_at: [0; 9],
@@ -198,17 +207,33 @@ impl World {
         &self.risk
     }
 
+    pub fn merchant_stock(&self, id: usize) -> Option<&warehouse::MerchantStock> {
+        self.merchant_stock.get(id)?.as_ref()
+    }
+
+    pub fn set_merchant_stock(&mut self, id: usize, stock: warehouse::MerchantStock) -> bool {
+        if id >= 6 || self.inactive(id) || !stock.valid() {
+            return false;
+        }
+        self.merchant_stock[id] = Some(stock);
+        true
+    }
+
     pub fn snapshot(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("fixed integer snapshot")
     }
 
     pub fn restore(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > 8192 {
+        if bytes.len() > 65536 {
             return None;
         }
         let w: Self = serde_json::from_slice(bytes).ok()?;
         let initial = Self::new(0);
         if w.version != 1
+            || w.merchant_stock
+                .iter()
+                .enumerate()
+                .any(|(id, stock)| stock.as_ref().is_some_and(|s| !s.valid() || w.inactive(id)))
             || w.stock.iter().any(|&s| s > CAP)
             || w.retail
                 .due
@@ -270,6 +295,9 @@ impl World {
             return;
         }
         self.parties[id].cargo = 0;
+        if let Some(stock) = self.merchant_stock.get_mut(id) {
+            *stock = None;
+        }
         self.hub_until[id] = 0;
         self.replacement_at[id] = self.cursor.saturating_add(delay.clamp(1, 432));
     }

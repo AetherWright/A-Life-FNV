@@ -61,6 +61,7 @@ def update(handle, pos, route, speed, payload, owner=CORE):
 
 
 def script(name, params, result):
+    if name=="ALife_Atlas": return 22
     if name=="ALife_Approach":
         return 21
     if name == "ALife_Gates":
@@ -352,9 +353,31 @@ if "--market" in sys.argv:
     invoke("on-config-changed","custom_trade")
     activate(merchant)
     assert road.panels
+    # Save while a merchant is live, reload, wait into the next leg and
+    # re-materialize the same party. It must not regenerate its original purse
+    # or ammunition. Strategic resupply may change water independently.
+    event("before-save")
+    ledger=json.loads(saved["mojave"])["merchant_stock"]
+    assert ledger[0]["caps"]==road.merchant_stocks[merchant][15]
+    assert ledger[0]["goods"]["701"]==1 and ledger[0]["goods"]["305"]==29
+    assert ledger[4] is None
     event("game-loaded")
     assert not road.panels and not road.actors
-    print(f"Road Exchange UI, exact merchant binding, rollback and lifecycle passed. Peak shared fuel = {max(fuel):,}")
+    road.mojave=False
+    days=15.01/144
+    tick(4)
+    assert "queued" in cmd(9,0),cmd(8,0)
+    road.mojave=True
+    tick(4)
+    replacement=road.trader
+    assert replacement!=merchant
+    actual=road.merchant_stocks[replacement]
+    assert actual[15]==ledger[0]["caps"] and actual[701]==1 and actual[305]==29,actual
+    assert actual.get(0x151A3,0)==json.loads(saved["mojave"])["parties"][0]["cargo"]+ledger[0]["water_extra"]
+    activate(replacement)
+    assert 701 in rows("stock")
+    ui("","panel-closed")
+    print(f"Road Exchange UI, persistent merchant binding, rollback and lifecycle passed. Peak shared fuel = {max(fuel):,}")
     sys.exit(0)
 
 if "--pool" in sys.argv:
@@ -588,6 +611,10 @@ if "--quiet" in sys.argv:
     if "--baked" in sys.argv:
         fresh()
         assert "baked" in cmd(18,1)
+        if "--atlas" in sys.argv:
+            assert "reachable markers" in cmd(22),cmd(22)
+            assert "marker" in cmd(22,0),cmd(22,0)
+            assert "grade" in cmd(18,1),cmd(18,1)
         dx, dy = 7 / math.hypot(7,11), 11 / math.hypot(7,11)
         road.player = record(x=-83968.+8200*dx,y=-100352.+8200*dy,z=8376.)
         road.mojave = True
@@ -696,7 +723,7 @@ wagon().state = "materialized-online"
 road.visible = False
 tick(18)
 assert len(agents) == 11 and len(road.actors) == 2 and len(road.resources) == 10
-assert "0.11.0" in status_text() and "trader alias escort alias" in status_text()
+assert "0.12.0" in status_text() and "trader alias escort alias" in status_text()
 assert road.confidence == dict.fromkeys(road.actors, 4)
 guard = next(a for a in road.actors if a != road.trader)
 alias = road.aliases[road.trader]

@@ -83,7 +83,11 @@ impl Inventory for ActualInventory {
 // first version to stackable goods, excluding quest/non-playable/equipped
 // items and missing or nonpositive values. Do not trade weapons or armor.
 fn quote(item: u32, side: Side, equipped: &BTreeSet<u32>, known: [u32; 2]) -> Option<i32> {
-    if item == 0 || item == CAPS || equipped.contains(&item) {
+    if item == 0
+        || item == CAPS
+        || equipped.contains(&item)
+        || (!cfg!(feature = "debug-proxies") && warehouse::local(item).is_none())
+    {
         return None;
     }
     if !matches!(
@@ -540,6 +544,30 @@ impl Market {
             self.offer.clear();
             self.refresh();
             self.notice = "Goods or prices changed. Review the refreshed stock.".into();
+            return true;
+        }
+        // A completed trade must fit the persistent manifest. Reject before
+        // any transfer rather than silently dropping overflow at stream-out.
+        let (sold, bought) = self.offer.totals();
+        let max = i64::from(crate::warehouse::MAX_COUNT);
+        let caps = i64::from(self.inv.count(Side::Merchant, CAPS)) + bought - sold;
+        let new_stacks = self
+            .offer
+            .lines()
+            .filter(|l| l.side == Side::Player && self.inv.count(Side::Merchant, l.item) == 0)
+            .count();
+        if caps > max
+            || inventory::items(self.inv.merchant)
+                .len()
+                .saturating_add(new_stacks)
+                > crate::warehouse::MAX_STACKS
+            || self.offer.lines().any(|l| {
+                l.side == Side::Player
+                    && i64::from(self.inv.count(Side::Merchant, l.item)) + i64::from(l.quantity)
+                        > max
+            })
+        {
+            self.notice = "Merchant storage limit; reduce your offer.".into();
             return true;
         }
         match trade::exchange(&mut self.inv, &self.offer) {

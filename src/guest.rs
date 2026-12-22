@@ -63,6 +63,7 @@ struct Session {
 thread_local! {
     static GATES_ID: Cell<u32> = const {Cell::new(0)};
     static MODULES_ID: Cell<u32> = const {Cell::new(0)};
+    static ATLAS_ID: Cell<u32> = const { Cell::new(0) };
     static ROAD_ID: Cell<u32> = const {Cell::new(0)};
     static RECORD_ID: Cell<u32> = const {Cell::new(0)};
     static SHOPS_ID: Cell<u32> = const { Cell::new(0) };
@@ -199,6 +200,18 @@ impl CodeModV03 for Mojave {
             .map_err(|e| e.message)?,
         );
         ROAD_ID.set(road_command("ALife_Road")?);
+        ATLAS_ID.set(
+            script::register(
+                "ALife_Atlas",
+                &[script::Param {
+                    name: "node".into(),
+                    kind: script::ParamType::Int,
+                    optional: true,
+                }],
+                script::ParamType::Text,
+            )
+            .map_err(|e| e.message)?,
+        );
         RECORD_ID.set(road_command("ALife_Record")?);
         SHOPS_ID.set(
             script::register(
@@ -353,6 +366,16 @@ impl CodeModV03 for Mojave {
                     s.status()
                 }
             })));
+        }
+        if id == ATLAS_ID.get() {
+            let node = args
+                .first()
+                .and_then(Value::as_int)
+                .and_then(|n| usize::try_from(n).ok());
+            return Ok(Value::Text(survey::atlas().map_or_else(
+                || "No atlas: re-bake FalloutNV.esm with 0.12.0 mojave.py".into(),
+                |a| a.report(node),
+            )));
         }
         if id == ROAD_ID.get() || id == RECORD_ID.get() {
             let n = args.first().and_then(Value::as_int).unwrap_or(-3);

@@ -186,36 +186,43 @@ pub fn baked(road: usize, bytes: &[u8]) -> Option<Trail> {
         }
         data = rest;
     }
-    if !data.is_empty() && form_catalog(data).is_none() {
-        return None;
-    }
+    trailer_parts(data)?;
     Trail::from_bytes(road, target?, if road == 8 { 3.5 } else { 2.5 })
 }
 
 // Local FalloutNV.esm IDs, not load-order-dependent runtime form IDs.
 // A valid optional AFID trailer follows the ten ALR1 lanes.
-fn form_catalog(data: &[u8]) -> Option<impl Iterator<Item = (u8, u32)> + '_> {
-    let body = data.strip_prefix(b"AFID")?;
-    let (&count, rows) = body.split_first()?;
-    if count > 11 || rows.len() != count as usize * 5 {
-        return None;
-    }
-    let mut seen = 0u16;
-    let entries = rows
-        .as_chunks::<5>()
-        .0
-        .iter()
-        .map(|row| (row[0], u32::from_le_bytes(row[1..].try_into().unwrap())));
-    for (slot, id) in entries.clone() {
-        if slot >= 11 || seen & (1 << slot) != 0 || !(1..=0x00ff_ffff).contains(&id) {
+fn trailer_parts(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (forms, tail) = if let Some(body) = data.strip_prefix(b"AFID") {
+        let (&count, rows) = body.split_first()?;
+        if count > 11 {
             return None;
         }
-        seen |= 1 << slot;
+        let (entries, tail) = rows.split_at_checked(count as usize * 5)?;
+        let mut seen = 0u16;
+        for row in entries.as_chunks::<5>().0 {
+            let (slot, id) = (row[0], u32::from_le_bytes(row[1..].try_into().ok()?));
+            if slot >= 11 || seen & (1 << slot) != 0 || !(1..=0x00ff_ffff).contains(&id) {
+                return None;
+            }
+            seen |= 1 << slot;
+        }
+        (entries, tail)
+    } else {
+        (&[][..], data)
+    };
+    if tail.is_empty() {
+        return Some((forms, tail));
     }
-    Some(entries)
+    let body = tail.strip_prefix(b"AIDX")?;
+    let (size, payload) = body.split_at_checked(4)?;
+    if u32::from_le_bytes(size.try_into().ok()?) as usize != payload.len() {
+        return None;
+    }
+    Some((forms, payload))
 }
 
-pub fn baked_form(bytes: &[u8], role: u8) -> Option<u32> {
+fn trailers(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut data = split_bake(bytes)?.1.strip_prefix(b"ALR1")?;
     for _ in ROADS {
         let (count, body) = data.split_at_checked(2)?;
@@ -225,7 +232,21 @@ pub fn baked_form(bytes: &[u8], role: u8) -> Option<u32> {
         }
         data = body.get(n * 12..)?;
     }
-    form_catalog(data)?
-        .find(|(slot, _)| *slot == role)
-        .map(|(_, id)| id)
+    trailer_parts(data)
+}
+
+pub fn baked_form(bytes: &[u8], role: u8) -> Option<u32> {
+    let (forms, _) = trailers(bytes)?;
+    forms
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .find(|r| r[0] == role)
+        .map(|r| u32::from_le_bytes(r[1..].try_into().unwrap()))
+}
+
+/// Independent optional atlas. Old ALR2 files have no extension.
+pub fn atlas_data(bytes: &[u8]) -> Option<&[u8]> {
+    let (_, data) = trailers(bytes)?;
+    (!data.is_empty()).then_some(data)
 }
