@@ -175,6 +175,8 @@ pub struct World {
     #[serde(default = "convoy_targets")]
     convoy_targets: [usize; 2],
     #[serde(default)]
+    convoy_west: [bool; 2],
+    #[serde(default)]
     ranger_started: [bool; 4],
     #[serde(default)]
     veteran_hops: u8,
@@ -222,7 +224,9 @@ impl Default for Accounts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Network {
     costs: [u32; ROADS.len()],
-    corridor: [bool; LEGACY_ROADS],
+    east: [bool; LEGACY_ROADS],
+    west: [bool; LEGACY_ROADS],
+    quarry: Option<bool>,
     ranger_forms: [bool; 2],
     patrol_priority: [u8; ROADS.len()],
     reserves: [u8; LEGACY_TOWNS],
@@ -231,7 +235,9 @@ impl Default for Network {
     fn default() -> Self {
         Self {
             costs: [0; ROADS.len()],
-            corridor: [false; LEGACY_ROADS],
+            east: [false; LEGACY_ROADS],
+            west: [false; LEGACY_ROADS],
+            quarry: None,
             ranger_forms: [false; 2],
             patrol_priority: [0; ROADS.len()],
             reserves: [20; LEGACY_TOWNS],
@@ -278,6 +284,7 @@ impl World {
             gates: false,
             outpost_locked: false,
             convoy_targets: convoy_targets(),
+            convoy_west: [false; 2],
             ranger_started: [false; 4],
             veteran_hops: 0,
             hub_exports: [0; 2],
@@ -294,7 +301,73 @@ impl World {
         }
     }
     fn through(&self, id: usize) -> bool {
-        Self::convoy_slot(id).is_some() && self.network.corridor.iter().any(|&b| b)
+        Self::convoy_slot(id).is_some() && self.has_corridor()
+    }
+    fn has_corridor(&self) -> bool {
+        self.network.east.iter().any(|&b| b)
+            || (self.network.quarry == Some(true) && self.network.west.iter().any(|&b| b))
+    }
+    pub fn apply_quarry_clearance(&mut self, cleared: Option<bool>) {
+        self.network.quarry = cleared;
+        // The current leg is never moved or cancelled. On the next departure
+        // a convoy with a stale western assignment rejoins the eastern line.
+        if cleared != Some(true) {
+            self.convoy_west = [false; 2];
+        }
+    }
+    fn use_west(&self, slot: usize) -> bool {
+        self.network.quarry == Some(true)
+            && self.network.west.iter().any(|&r| r)
+            && (self.convoy_west[slot] || !self.network.east.iter().any(|&r| r))
+    }
+    fn selected_costs(&self, slot: usize) -> [u32; ROADS.len()] {
+        let mask = if self.use_west(slot) {
+            &self.network.west
+        } else {
+            &self.network.east
+        };
+        std::array::from_fn(|r| {
+            if mask.get(r) == Some(&true) {
+                self.network.costs[r]
+            } else {
+                0
+            }
+        })
+    }
+    fn choose_corridor(&mut self, id: usize) {
+        let Some(slot) = Self::convoy_slot(id) else {
+            return;
+        };
+        if self.network.quarry != Some(true) || !self.network.west.iter().any(|&r| r) {
+            self.convoy_west[slot] = false;
+            return;
+        }
+        if !self.network.east.iter().any(|&r| r) {
+            self.convoy_west[slot] = true;
+            return;
+        }
+        // Both safe alternatives remain possible. Distance and current road
+        // conditions bias the choice, but only at the two terminal hubs.
+        let weight = |mask: &[bool; LEGACY_ROADS]| -> u64 {
+            mask.iter()
+                .enumerate()
+                .filter(|(_, b)| **b)
+                .map(|(r, _)| {
+                    u64::from(self.network.costs[r])
+                        + 15 * u64::from(self.risk[r])
+                        + 3 * u64::from(self.traffic[r])
+                })
+                .sum::<u64>()
+        };
+        let east = weight(&self.network.east);
+        let west = weight(&self.network.west);
+        let mut draw = self
+            .cursor
+            .wrapping_add((id as u64).wrapping_mul(0x9e3779b97f4a7c15));
+        draw = (draw ^ (draw >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        draw = (draw ^ (draw >> 27)).wrapping_mul(0x94d049bb133111eb);
+        draw ^= draw >> 31;
+        self.convoy_west[slot] = draw % (east + west) < east;
     }
     pub fn delivery_amount(&self, id: usize) -> u8 {
         let p = &self.parties[id];
@@ -318,12 +391,14 @@ impl World {
     pub fn convoy_report(&self, id: usize) -> String {
         Self::convoy_slot(id).map_or(String::new(), |s| {
             format!(
-                " | objective {} | hub pickup {} drop {} | operating caps {}",
+                " | objective {} | route {} | Quarry {} | hub pickup {} drop {} | operating caps {}",
                 if self.through(id) {
                     TOWNS[self.convoy_targets[s]].0
                 } else {
                     "local route"
                 },
+                if !self.through(id) { "local" } else if self.use_west(s) { "western" } else { "via Novac" },
+                match self.network.quarry { Some(true) => "clear", Some(false) => "closed", None => "unknown (closed)" },
                 self.hub_exports[s],
                 self.hub_imports[s],
                 self.accounts.convoy[s]
@@ -363,12 +438,7 @@ impl World {
             return None;
         }
         let (from, to) = if slot == 0 { (2, 5) } else { (5, 2) };
-        let mut costs = self.network.costs;
-        for (r, c) in costs.iter_mut().enumerate() {
-            if !self.network.corridor.get(r).copied().unwrap_or(false) {
-                *c = 0;
-            }
-        }
+        let costs = self.selected_costs(slot);
         let r = map::next_road(from, to, &costs)?;
         Some(Party::new(
             Role::Caravan,
@@ -382,13 +452,14 @@ impl World {
     }
     pub fn seed_convoy_corridor(&mut self) {
         for id in [1, 3] {
+            self.choose_corridor(id);
             if let Some(p) = self.convoy_seed(id) {
                 self.parties[id] = p;
             }
         }
     }
     /// Transient, immutable map facts; strategic state and stock are saved.
-    /// Zero = no verified connection. Both convoys use one reversible corridor.
+    /// Zero = no verified connection. East and west are independent complete corridors.
     pub fn configure_network(
         &mut self,
         costs: [u32; ROADS.len()],
@@ -404,23 +475,8 @@ impl World {
             patrol_priority: priority,
             ..Network::default()
         };
-        let mut town = 2;
-        let mut corridor = [false; LEGACY_ROADS];
-        for _ in 0..LEGACY_TOWNS {
-            if town == 5 {
-                self.network.corridor = corridor;
-                break;
-            }
-            let Some(r) = map::next_road(town, 5, &costs).filter(|&r| r < LEGACY_ROADS) else {
-                break;
-            };
-            if corridor[r] {
-                break;
-            }
-            corridor[r] = true;
-            let (a, b, _) = ROADS[r];
-            town = if a == town { b } else { a };
-        }
+        self.network.east = Self::corridor(&costs, &[1, 2, 3, 4, 5]);
+        self.network.west = Self::corridor(&costs, &[0, 1, 9]);
         for id in 12..PARTY_COUNT {
             if !self.ranger_started[id - 12] && ranger_forms[0] && (id != 15 || ranger_forms[1]) {
                 if let Some(seed) = self.ranger_seed(id) {
@@ -429,6 +485,26 @@ impl World {
                 }
             }
         }
+    }
+    fn corridor(costs: &[u32; ROADS.len()], allowed: &[usize]) -> [bool; LEGACY_ROADS] {
+        let costs = std::array::from_fn(|r| if allowed.contains(&r) { costs[r] } else { 0 });
+        let mut town = 2;
+        let mut mask = [false; LEGACY_ROADS];
+        for _ in 0..LEGACY_TOWNS {
+            if town == 5 {
+                return mask;
+            }
+            let Some(r) = map::next_road(town, 5, &costs) else {
+                break;
+            };
+            if mask[r] {
+                break;
+            }
+            mask[r] = true;
+            let (a, b, _) = ROADS[r];
+            town = if a == town { b } else { a };
+        }
+        [false; LEGACY_ROADS]
     }
     pub fn cursor(&self) -> u64 {
         self.cursor
@@ -590,6 +666,7 @@ impl World {
         self.replacement_at[id] = self.cursor.saturating_add(delay.clamp(1, 432));
     }
     fn replace_party(&mut self, id: usize) {
+        self.choose_corridor(id);
         let seed = if id >= 12 {
             let Some(seed) = self.ranger_seed(id) else {
                 return;
@@ -678,7 +755,7 @@ impl World {
             {
                 *s = s.saturating_add_signed(delta).min(CAP);
             }
-            if self.network.corridor.iter().any(|&r| r) {
+            if self.has_corridor() {
                 // Local economic income/expenses slowly restore a working
                 // balance, preventing finite initial funds from halting trade.
                 for wallet in &mut self.accounts.town {
@@ -837,6 +914,7 @@ impl World {
         for (r, &(a, b, _)) in ROADS.iter().enumerate() {
             if (id < 12 && r >= LEGACY_ROADS)
                 || (id >= 12 && (r < LEGACY_ROADS || self.network.costs[r] == 0))
+                || (Self::convoy_slot(id).is_some() && self.network.quarry != Some(true) && r == 9)
                 || (town != a && town != b)
             {
                 continue;
@@ -889,20 +967,38 @@ impl World {
             let slot = Self::convoy_slot(id).unwrap();
             if town == self.convoy_targets[slot] {
                 self.convoy_targets[slot] = if town == 2 { 5 } else { 2 };
+                self.choose_corridor(id);
             }
-            let mut costs = self.network.costs;
-            for (r, cost) in costs.iter_mut().enumerate() {
-                if !self.network.corridor.get(r).copied().unwrap_or(false) {
-                    *cost = 0;
+            let costs = self.selected_costs(slot);
+            // Old saves can be outside the new corridor. Always route back
+            // through a legal junction; never begin an uncleared western leg.
+            let permitted =
+                |r: usize| r < LEGACY_ROADS && (r != 9 || self.network.quarry == Some(true));
+            let verified = std::array::from_fn(|r| {
+                if permitted(r) {
+                    self.network.costs[r]
+                } else {
+                    0
+                }
+            });
+            let fallback = std::array::from_fn(|r| {
+                if permitted(r) {
+                    u32::from(ROADS[r].2)
+                } else {
+                    0
+                }
+            });
+            let goal = self.convoy_targets[slot];
+            next = map::next_road(town, goal, &costs)
+                .or_else(|| map::next_road(town, goal, &verified))
+                .or_else(|| map::next_road(town, goal, &fallback))
+                .unwrap_or(next);
+        } else if id < 12 {
+            if let Some(r) = map::contract(id, town) {
+                if r != 9 || Self::convoy_slot(id).is_none() || self.network.quarry == Some(true) {
+                    next = r;
                 }
             }
-            // Legacy saves can be off the new corridor. Join using verified
-            // roads first, then resume the common end-to-end corridor.
-            next = map::next_road(town, self.convoy_targets[slot], &costs)
-                .or_else(|| map::next_road(town, self.convoy_targets[slot], &self.network.costs))
-                .unwrap_or_else(|| map::contract(id, town).unwrap_or(next));
-        } else if id < 12 {
-            next = map::contract(id, town).unwrap_or(next);
         } else if id == 15 {
             // Return to Camp Golf after three station legs; once returning,
             // keep that objective until home, even over several links.
@@ -974,6 +1070,7 @@ impl World {
             let close =
                 |p: &Party| p.road == raider.road && p.offset().abs_diff(raider.offset()) <= 1;
             let locked = self.outpost_locked;
+            let corridor_available = self.has_corridor();
             let unavailable = self.replacement_at;
             let risk = &mut self.risk[raider.road];
             if self.parties.iter().enumerate().any(|(i, p)| {
@@ -993,8 +1090,7 @@ impl World {
             } else if let Some((_, victim)) = self.parties.iter_mut().enumerate().find(|(i, p)| {
                 held & (1 << *i) == 0
                     && unavailable.get(*i).is_none_or(|&n| n == 0)
-                    && !(locked
-                        && (*i == 1 || (*i == 3 && self.network.corridor.iter().any(|&r| r))))
+                    && !(locked && (*i == 1 || (*i == 3 && corridor_available)))
                     && close(p)
                     && p.cargo > 0
             }) {

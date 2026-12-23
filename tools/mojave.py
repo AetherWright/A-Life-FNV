@@ -65,6 +65,10 @@ FORM_ROLES = (
     ("patrol_armor", b"ARMO", ("armornvncrrangerpatrol",), 0xCE553),
     ("veteran_armor", b"ARMO", ("armornvncrrangercombat",), 0x129254),
     ("veteran_helmet", b"ARMO", ("helmetnvncrranger",), 0x145EC5),
+    # The unmarked Claws Out objective uses these two ORIGINAL placed
+    # Quarry Junction creatures, not a leveled deathclaw base or a kill count.
+    ("quarry_alpha_ref", b"ACRE", (), 0xE601E),
+    ("quarry_mother_ref", b"ACRE", (), 0xE5CD1),
 )
 ITEM_TAGS = {b'ALCH': 1, b'AMMO': 2, b'MISC': 3}
 FORM_TAGS = {r[1] for r in FORM_ROLES} | set(ITEM_TAGS) | {b"DOOR"}
@@ -161,6 +165,9 @@ def records(f, end, worlds, world=None, cell=None, depth=0):
             b"NAVM",
             b"LAND",
         } | FORM_TAGS):
+            f.seek(stop)
+            continue
+        if tag == b"ACRE" and form not in (0xE601E, 0xE5CD1):
             f.seek(stop)
             continue
         if size > MAX_RECORD:
@@ -398,6 +405,50 @@ class Network:
         key = min(candidates, key=gap, default=None)
         return key if key is not None and gap(key) <= 2048 else None
 
+    def walkable_distance(self, k, v):
+        """Exactly the edge predicate used by road-first and distance modes."""
+        a, b = self.points[k], self.points[v]
+        w = dist(a, b)
+        if k not in self.pavement or v not in self.pavement:
+            if k in self.steep or v in self.steep:
+                return None
+            if abs(b[2] - a[2]) > MAX_GRADE * hypot(b[0]-a[0], b[1]-a[1]):
+                return None
+        if w > 1250 and self.portal(k, v) is None:
+            return None
+        return w
+
+    def approach_candidates(self, point, radius=12288, vertical=1536):
+        """Actual nearby triangles; never invent a connection across a gap."""
+        x, y = (floor(v / 2048) for v in point[:2])
+        bins = ceil(radius/2048)
+        for i in range(x-bins,x+bins+1):
+            for j in range(y-bins,y+bins+1):
+                for k in self.bins.get((i,j),()):
+                    if not self.links[k]:
+                        continue
+                    p=self.points[k]
+                    if abs(p[2]-point[2])<=vertical and dist(p[:2],point[:2])<=radius:
+                        yield dist(p,point), k
+
+    def walkable_component(self, start, labels, sizes):
+        """Label each reached safe component once, independent of travel cost."""
+        if start in labels:
+            return labels[start]
+        root=start
+        labels[start]=root
+        stack=[start]
+        count=0
+        while stack:
+            k=stack.pop()
+            count+=1
+            for v,_ in self.links[k]:
+                if v not in labels and self.walkable_distance(k,v) is not None:
+                    labels[v]=root
+                    stack.append(v)
+        sizes[root]=count
+        return root
+
     def paths(self, start, targets, budget=float("inf")):
         for k, chain in self.chains(start, targets, budget):
             yield k, [self.points[i] for i in chain]
@@ -417,16 +468,8 @@ class Network:
                 pending.remove(k)
             for v, w in self.links[k]:
                 if mode != "preferred":
-                    a, b = self.points[k], self.points[v]
-                    w = dist(a, b)
-                    if k not in self.pavement or v not in self.pavement:
-                        if k in self.steep or v in self.steep:
-                            continue
-                        if abs(b[2] - a[2]) > MAX_GRADE * hypot(
-                            b[0] - a[0], b[1] - a[1]
-                        ):
-                            continue
-                    if w > 1250 and self.portal(k, v) is None:
+                    w = self.walkable_distance(k, v)
+                    if w is None:
                         continue
                     if mode == "road-first":
                         w *= (self.travel_cost(k) + self.travel_cost(v)) * 0.5
@@ -624,7 +667,7 @@ def bake(path, road_first=False):
             lanes[i] = points
         else:
             missing[i] = attempts[i][0]["error"]
-    ranger = bake_rangers(net, marks, snaps, road_first)
+    ranger = bake_rangers(net, marks, snaps, road_first, hubs)
     # Keep only exterior grids with NAVM. Skip ambiguous coordinates.
     index = {}
     for cell in {parts[0] for parts in meshes.values()}:
@@ -673,30 +716,81 @@ def bake(path, road_first=False):
     )
 
 
-def bake_rangers(net, marks, snaps, road_first):
-    anchors, keys = [], []
+def bake_rangers(net, marks, snaps, road_first, hubs=()):
+    # Map markers often sit on isolated camp/roof/navmesh islands. Require
+    # an approach on a component which actually connects two named stations.
+    # Cache components once across candidates (including failed tiny islands).
+    anchors, keys, options, marker_ids = [None]*7, [None]*7, [], []
+    labels, sizes = {}, {}
+    hub_components = defaultdict(int)
+    if any(m["name"].casefold() in {n.casefold() for n in RANGER_HUBS} for m in marks.values()):
+        for hub in hubs:
+            key=hub["triangle"]
+            if key is not None:
+                hub_components[net.walkable_component(key,labels,sizes)]+=1
     for name in RANGER_HUBS:
-        matches = [fid for fid in snaps if marks[fid]["name"].casefold() == name.casefold()]
-        if len(matches) != 1:
-            anchors.append(None)
-            keys.append(None)
-            continue
-        fid = matches[0]
-        key = snaps[fid]
-        keys.append(key)
-        anchors.append(dict(id=fid, xyz=net.points[key]))
-    lanes, missing = {}, {}
-    for i, (a,b) in enumerate(RANGER_LANES,10):
+        matches = [fid for fid,m in marks.items()
+                   if not m["disabled"] and m["name"].casefold()==name.casefold()]
+        fid=matches[0] if len(matches)==1 else None
+        marker_ids.append(fid)
+        by_component={}
+        if fid is not None:
+            for gap,k in net.approach_candidates(marks[fid]["xyz"]):
+                root=net.walkable_component(k,labels,sizes)
+                candidate=(gap,k)
+                if root not in by_component or candidate < by_component[root]:
+                    by_component[root]=candidate
+        options.append(by_component)
+    # Pick a coherent shared network, not twelve independent nearest-point
+    # guesses. Prioritize achievable ABI links, station coverage and links
+    # to the established legacy travel network. Prefer nearer approaches.
+    remaining=set(range(7))
+    while remaining:
+        components={root for i in remaining for root in options[i]}
+        def score(root):
+            covered={i for i in remaining if root in options[i]}
+            links=sum(a in covered and b in covered and options[a][root][1]!=options[b][root][1]
+                      for a,b in RANGER_LANES)
+            return (links,len(covered),hub_components[root],
+                    -sum(options[i][root][0] for i in covered),sizes[root],-root)
+        if not components:
+            break
+        root=max(components,key=score)
+        if score(root)[0]==0:
+            break
+        for i in sorted(remaining.copy()):
+            if root not in options[i]:
+                continue
+            gap,key=options[i][root]
+            fid=marker_ids[i]
+            keys[i]=key
+            anchors[i]=dict(id=fid,xyz=net.points[key],offset=round(gap,1),
+                            component_triangles=sizes[root],
+                            legacy_hubs=hub_components[root],
+                            nearest_marker_anchor=key==snaps.get(fid))
+            remaining.remove(i)
+    lanes,missing,attempts={}, {}, {}
+    for i,(a,b) in enumerate(RANGER_LANES,10):
         if None in (keys[a],keys[b]):
-            missing[i] = "missing named station marker"
+            missing[i]="no shared walkable station approach within 12288 units"
             continue
-        limit = max(3000, 3.9 * dist(anchors[a]["xyz"],anchors[b]["xyz"]))
-        points, attempts = route(net,keys[a],keys[b],limit,road_first)
+        if labels[keys[a]]!=labels[keys[b]]:
+            missing[i]="different walkable components"
+            continue
+        if keys[a]==keys[b]:
+            missing[i]="coincident approaches"
+            continue
+        limit=max(3000,3.9*dist(anchors[a]["xyz"],anchors[b]["xyz"]))
+        # Ranger paths always use the safe slope/seam graph even if the
+        # original ten lanes were baked with the legacy preferred mode.
+        points,attempts[i]=route(net,keys[a],keys[b],limit,True)
         if points:
-            lanes[i] = points
+            lanes[i]=points
         else:
-            missing[i] = attempts[-1]["error"]
-    return dict(anchors=anchors,lanes=lanes,missing=missing)
+            missing[i]=attempts[i][-1]["error"]
+    return dict(anchors=anchors,lanes=lanes,missing=missing,attempts=attempts,
+                candidates={name:len(options[i]) for i,name in enumerate(RANGER_HUBS)},
+                markers={name:marker_ids[i] for i,name in enumerate(RANGER_HUBS)})
 
 
 def ranger_payload(r):
@@ -938,8 +1032,8 @@ def personalize(template, dest, lanes):
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.14.0":
-            raise ValueError("use the original 0.14.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.15.0":
+            raise ValueError("use the original 0.15.0 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -972,7 +1066,7 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.14.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.15.0 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
@@ -1018,7 +1112,7 @@ def main():
         if cursor > len(data) or not count:
             parser.error("invalid or empty lane data")
         args.out.mkdir(exist_ok=True, parents=True)
-        output = args.out / "ALife-FNV-0.14.0-local.zip"
+        output = args.out / "ALife-FNV-0.15.0-local.zip"
         personalize(args.template, output, data)
         print(f"Reused {count} baked lanes and {cells} indexed cells from {args.reuse_roads}")
         print(output)
@@ -1033,8 +1127,14 @@ def main():
     dest = args.out / "roads.bin"
     dest.write_bytes(payload(graph))
     print(graph["stats"], "Missing lanes", graph["missing"], flush=True)
-    print("Ranger stations", {n: a["id"] if a else None for n,a in zip(RANGER_HUBS,graph["ranger"]["anchors"])},
-          "Missing Ranger lanes", graph["ranger"]["missing"], flush=True)
+    print("Ranger station markers", graph["ranger"]["markers"], flush=True)
+    print("Ranger approaches", {n: {k:a[k] for k in ("offset","component_triangles","legacy_hubs")}
+        if a else None for n,a in zip(RANGER_HUBS,graph["ranger"]["anchors"])},
+        "Missing Ranger lanes", graph["ranger"]["missing"], flush=True)
+    print("Ranger candidate components", graph["ranger"]["candidates"], flush=True)
+    for i, attempts in graph["ranger"]["attempts"].items():
+        if i not in graph["ranger"]["lanes"]:
+            print("Ranger lane",i,attempts,flush=True)
     print("Verified local form IDs", {row["role"]: f"{row['id']:08X}" for row in graph["forms"].values()})
     for i, attempts in graph["attempts"].items():
         if len(attempts) > 1:
@@ -1052,7 +1152,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.14.0-local.zip"
+            output = args.out / "ALife-FNV-0.15.0-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return

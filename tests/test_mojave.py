@@ -64,7 +64,7 @@ def mesh(fid, cell, points, neighbor, back, kind, water):
     return rec(b"NAVM", fid, data, 0x40000)
 
 
-def fixture(kind=0, water=False, evidence=False, ranger=False):
+def fixture(kind=0, water=False, evidence=False, ranger=False, islands=False):
     a, b = m.center(m.HUBS[1]), m.center(m.HUBS[2])
     points = [tuple(x + (y - x) * j / 159 for x, y in zip(a, b)) for j in range(160)]
     marks = (
@@ -75,7 +75,12 @@ def fixture(kind=0, water=False, evidence=False, ranger=False):
     marks += marker(4, b"Primm South", points[33]) + marker(5, b"North", points[90])
     if ranger:
         for j, name in enumerate(m.RANGER_HUBS):
-            marks += marker(1000+j,name.encode(),points[10+20*j])
+            xy=points[10+20*j]
+            if islands:
+                xy=(xy[0],xy[1]+600)
+            marks += marker(1000+j,name.encode(),xy)
+        for fid in (0xE601E,0xE5CD1):
+            marks += rec(b"ACRE",fid,sub(b"NAME",pack("<I",0x100)))
     if evidence:
         def placed(tag,fid,base,flags=0,extra=b""):
             return rec(tag,fid,sub(b"NAME",pack("<I",base))+sub(b"DATA",pack("<6f",*a,8376,0,0,0))+extra,flags)
@@ -93,6 +98,10 @@ def fixture(kind=0, water=False, evidence=False, ranger=False):
             b"".join(sub(b"BTXT", pack("<IB3x", 3, j)) for j in range(4)),
         )
         nav = mesh(101 - i, cell, points[i * 80 : i * 80 + 80], 100 + i, i, kind, water)
+        if islands and i == 0:
+            for j in range(7):
+                x,y=points[10+20*j]
+                nav += mesh(200+j,cell,[(x,y+600),(x+40,y+600)],9000+j,0,0,False)
         ext += rec(
             b"CELL", cell, sub(b"XCLC", pack("<ii", *[(-14, -14), (-18, -20)][i]))
         ) + group(cell, 6, group(cell, 9, land + nav))
@@ -147,6 +156,16 @@ class Graph(unittest.TestCase):
         self.assertNotIn(17,m.catalog_forms({0x152CBE:(b"WEAP","fixture")}))
         closed=self.graph(fixture())
         self.assertFalse(closed["ranger"]["lanes"])
+
+    def test_ranger_approach_escapes_disconnected_marker_islands(self):
+        g=self.graph(fixture(ranger=True,islands=True))
+        self.assertEqual(g["stats"]["ranger_anchors"],7)
+        self.assertEqual(g["stats"]["ranger_lanes"],11)
+        self.assertTrue(all(a["component_triangles"]==160 for a in g["ranger"]["anchors"]))
+        self.assertTrue(all(not a["nearest_marker_anchor"] for a in g["ranger"]["anchors"]))
+        self.assertTrue(all(0<a["offset"]<1000 for a in g["ranger"]["anchors"]))
+        self.assertEqual(g["forms"][22]["id"],0xE601E)
+        self.assertEqual(g["forms"][23]["id"],0xE5CD1)
 
     def test_atlas(self):
         a = self.graph(fixture())["atlas"]
@@ -333,7 +352,7 @@ class Graph(unittest.TestCase):
             with zipfile.ZipFile(src, "w") as out:
                 for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
                     root = "NVForever/CodeMods/" + name + "/"
-                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.14.0"')
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.15.0"')
                     out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
             with zipfile.ZipFile(src, "a") as out:
                 out.writestr("NVForever/CodeMods/alife-fnv/config.toml", "[debug_markers]\ntype=\"bool\"\ndefault=false")

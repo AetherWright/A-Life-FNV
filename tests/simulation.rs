@@ -409,6 +409,7 @@ fn common_corridor_and_station_network_survive_save_and_replacement() {
         costs[i] = 100;
     }
     w.configure_network(costs, [true, true], [0; ROADS.len()]);
+    w.apply_quarry_clearance(Some(true));
     w.seed_convoy_corridor();
     assert_eq!(w.roster_count(), 16);
     assert_eq!(w.parties()[1].endpoints(), (2, 1));
@@ -432,6 +433,7 @@ fn common_corridor_and_station_network_survive_save_and_replacement() {
         if t == 200 {
             let mut migrated = World::restore(&w.snapshot()).unwrap();
             migrated.configure_network(costs, [true, true], [0; ROADS.len()]);
+            migrated.apply_quarry_clearance(Some(true));
             assert_eq!(migrated, w);
         }
     }
@@ -457,6 +459,7 @@ fn convoy_hub_sale_and_buy_conserve_accounts_and_real_transfers() {
         costs[r] = 100;
     }
     w.configure_network(costs, [false, false], [0; ROADS.len()]);
+    w.apply_quarry_clearance(Some(true));
     w.seed_convoy_corridor();
     assert_eq!(w.delivery_amount(1), 6);
     let before = serde_json::to_value(&w).unwrap();
@@ -475,4 +478,72 @@ fn convoy_hub_sale_and_buy_conserve_accounts_and_real_transfers() {
     assert!(!w.live_arrival(1, 2, 0));
     assert!(w.live_departure(1));
     assert_eq!(w.parties()[1].endpoints(), (1, 0));
+}
+
+#[test]
+#[cfg(not(feature = "debug-proxies"))]
+fn quarry_gate_prefers_novac_until_clear_then_uses_both_corridors() {
+    let mut w = World::new(0);
+    let mut costs = [0; ROADS.len()];
+    for r in [0, 1, 9] {
+        costs[r] = 30;
+    }
+    for r in [2, 3, 4, 5] {
+        costs[r] = 100;
+    }
+    w.configure_network(costs, [false; 2], [0; ROADS.len()]);
+    w.seed_convoy_corridor();
+    assert_eq!(w.parties()[1].endpoints(), (2, 3));
+    assert_eq!(w.parties()[3].endpoints(), (5, 4));
+    for t in 1..=STEPS_PER_DAY * 5 {
+        if t == STEPS_PER_DAY {
+            w.apply_quarry_clearance(Some(false));
+        }
+        w.advance(t);
+        for id in [1, 3] {
+            assert!(matches!(
+                w.parties()[id].endpoints(),
+                (2, 3)
+                    | (3, 2)
+                    | (3, 4)
+                    | (4, 3)
+                    | (4, 5)
+                    | (5, 4)
+                    | (2, 1)
+                    | (1, 2)
+                    | (1, 3)
+                    | (3, 1)
+            ));
+            assert!(w.convoy_report(id).contains("via Novac"));
+        }
+    }
+    let before = *w.parties().get(1).unwrap();
+    w.apply_quarry_clearance(Some(true));
+    assert_eq!(*w.parties().get(1).unwrap(), before);
+    let mut used = [false; 2];
+    for t in w.cursor() + 1..=w.cursor() + STEPS_PER_DAY * 40 {
+        w.advance(t);
+        for id in [1, 3] {
+            used[0] |= w.convoy_report(id).contains("via Novac");
+            used[1] |= w.convoy_report(id).contains("western");
+        }
+        if t.is_multiple_of(200) {
+            let mut restored = World::restore(&w.snapshot()).unwrap();
+            restored.configure_network(costs, [false; 2], [0; ROADS.len()]);
+            restored.apply_quarry_clearance(Some(true));
+            assert_eq!(restored, w);
+        }
+    }
+    assert!(used.into_iter().all(|x| x));
+    w.apply_quarry_clearance(None);
+    for t in w.cursor() + 1..=w.cursor() + STEPS_PER_DAY * 5 {
+        let old = [w.parties()[1], w.parties()[3]];
+        w.advance(t);
+        for (i, id) in [1, 3].into_iter().enumerate() {
+            if old[i].endpoints() != w.parties()[id].endpoints() {
+                assert_ne!(w.parties()[id].endpoints(), (0, 5));
+                assert_ne!(w.parties()[id].endpoints(), (5, 0));
+            }
+        }
+    }
 }

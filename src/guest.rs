@@ -495,6 +495,21 @@ fn outpost_stage() -> Option<u16> {
     quests::stage(q).ok()
 }
 
+// Claws Out has no normal journal quest stages. The objective is satisfied
+// only by the deaths of the two original placed Quarry Junction bosses.
+fn quarry_clearance() -> Option<bool> {
+    use nvforever_codemod::{actors, forms};
+    let resolve = |role, fallback| {
+        let local = crate::routes::baked_form(survey::bake(), role).unwrap_or(fallback);
+        forms::resolve("FalloutNV.esm", local)
+            .ok()
+            .filter(|&id| forms::form_type(id).is_ok_and(|s| s == "ACRE"))
+    };
+    let alpha = resolve(22, 0x000E601E)?;
+    let mother = resolve(23, 0x000E5CD1)?;
+    Some(actors::is_dead(alpha) && actors::is_dead(mother))
+}
+
 impl Session {
     fn status(&self) -> String {
         let Some(w) = &self.world else {
@@ -582,11 +597,14 @@ impl Session {
         };
         if first {
             self.survey.configure(w);
-            if fresh {
-                w.seed_convoy_corridor();
-            }
         }
         let changed = now > w.cursor;
+        if first || changed {
+            w.apply_quarry_clearance(quarry_clearance());
+        }
+        if fresh {
+            w.seed_convoy_corridor();
+        }
         // Skip intermediate catch-up hops after sleep or fast travel.
         let jumped = now.saturating_sub(w.cursor) > 1;
         if jumped {

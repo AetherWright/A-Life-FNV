@@ -205,6 +205,33 @@ if split:
         result = workers[PATROLS]("on-interop-call", caller, "traffic_v1", body)
         assert result.code == reason
 
+# The real guest reads both original creature references. Neither a single
+# boss death nor a missing record may unlock the western corridor.
+if "--quarry" in sys.argv:
+    ctx=record(calling_ref=None,self_ref=None,unit="console")
+    def track():
+        return invoke("call-function",8,[Variant("int",1)],ctx).payload
+    def check(step, expected):
+        global days
+        days=step/144 + 0.00001
+        event("tick",0.5)
+        assert expected in track(),track()
+    event("new-game")
+    check(0,"Quarry closed")
+    road.dead.add(0xE601E)
+    check(1,"Quarry closed")
+    road.dead.add(0xE5CD1)
+    check(2,"Quarry clear")
+    event("before-save")
+    event("game-loaded")
+    check(2,"Quarry clear")
+    road.dead.clear()
+    event("game-loaded")
+    check(2,"Quarry closed")
+    print(f"Quarry original reference gate and reload passed. Peak shared fuel = {max(fuel):,}")
+    sys.exit(0)
+
+
 # Synthetic local bake with explicit Camp Golf and station geometry.
 if "--rangers" in sys.argv:
     import math

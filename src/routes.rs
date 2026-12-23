@@ -198,14 +198,14 @@ pub fn baked(road: usize, bytes: &[u8]) -> Option<Trail> {
 fn trailer_parts(data: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let (forms, tail) = if let Some(body) = data.strip_prefix(b"AFID") {
         let (&count, rows) = body.split_first()?;
-        if count > 22 {
+        if count > 24 {
             return None;
         }
         let (entries, tail) = rows.split_at_checked(count as usize * 5)?;
         let mut seen = 0u32;
         for row in entries.as_chunks::<5>().0 {
             let (slot, id) = (row[0], u32::from_le_bytes(row[1..].try_into().ok()?));
-            if slot >= 22 || seen & (1 << slot) != 0 || !(1..=0x00ff_ffff).contains(&id) {
+            if slot >= 24 || seen & (1 << slot) != 0 || !(1..=0x00ff_ffff).contains(&id) {
                 return None;
             }
             seen |= 1 << slot;

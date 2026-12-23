@@ -295,6 +295,7 @@ class Road:
             "by-editor-id": self.named.get,
             "editor-id": lambda i: "WastelandRoadStraightLongB" if i == 0xBCDE else self.edids.get(i),
             "form-type": lambda f: ("NPC_" if f in (0x15C4DA, 0xED4D1,303,304,0x152CBE,0x179AFC) or f in self.vendors.values()
+                                    else "ACRE" if f in (0xE601E,0xE5CD1)
                                     else "CELL" if f in (self.vendor_cell,self.indexed)
                                     else "CONT" if f==500
                                     else "FACT" if f in (301,302)
