@@ -547,3 +547,102 @@ fn quarry_gate_prefers_novac_until_clear_then_uses_both_corridors() {
         }
     }
 }
+
+#[test]
+#[cfg(not(feature = "debug-proxies"))]
+fn multi_commodity_ledger_migrates_and_stays_bounded_over_time() {
+    use alife_fnv::logistics::{count, Catalog, Commodity as C};
+    let mut w = World::new(0);
+    let old = w.snapshot();
+    let catalog = Catalog::from([
+        (C::Stimpak, 0x15169),
+        (C::Ammo9mm, 0x8ed03),
+        (C::Ammo556, 0x4240),
+        (C::Ammo556Ap, 0x140a9f),
+        (C::CaravanLunch, 0x13d531),
+        (C::RepairKit, 0x140a68),
+    ]);
+    w.configure_commodities(&catalog);
+    assert_eq!(w.commodity_catalog().len(), 7);
+    assert_eq!(w.stock(), World::restore(&old).unwrap().stock());
+    let initial = w.snapshot();
+    w.configure_commodities(&catalog);
+    assert_eq!(initial, w.snapshot(), "catalog must never reseed goods");
+    for t in 1..=30 * STEPS_PER_DAY {
+        w.advance(t);
+        if t.is_multiple_of(STEPS_PER_DAY) {
+            let bytes = w.snapshot();
+            assert!(bytes.len() < 16384);
+            assert_eq!(World::restore(&bytes), Some(w.clone()));
+            for i in 0..6 {
+                let cargo = w.shipment(i).unwrap();
+                assert_eq!(count(cargo, C::Water), u16::from(w.parties()[i].cargo()));
+                assert!(cargo.iter().all(|(g, &n)| n <= g.cargo_cap(i)));
+            }
+        }
+    }
+    let state: serde_json::Value = serde_json::from_slice(&w.snapshot()).unwrap();
+    let flow = state["ledger"]["flow"].as_object().unwrap();
+    assert!(flow.values().any(|v| v["delivered"].as_u64().unwrap() > 0));
+    assert!(flow
+        .values()
+        .all(|v| v["loaded"].as_u64().unwrap() >= v["delivered"].as_u64().unwrap()));
+    let init: serde_json::Value = serde_json::from_slice(&initial).unwrap();
+    for (good, row) in flow {
+        let total = |v: &serde_json::Value| -> u64 {
+            ["depots", "shipments"]
+                .iter()
+                .flat_map(|k| v["ledger"][*k].as_array().unwrap())
+                .map(|m| m[good].as_u64().unwrap_or(0))
+                .sum()
+        };
+        assert_eq!(
+            total(&init) + row["produced"].as_u64().unwrap(),
+            total(&state) + row["consumed"].as_u64().unwrap() + row["lost"].as_u64().unwrap(),
+            "conservation of {good}"
+        );
+    }
+    let mut corrupt = state.clone();
+    corrupt["ledger"]["depots"][0]["water"] = 41.into();
+    assert!(World::restore(&serde_json::to_vec(&corrupt).unwrap()).is_none());
+    corrupt = state;
+    corrupt["ledger"]["catalog"]["ammo_9mm"] = 0.into();
+    assert!(World::restore(&serde_json::to_vec(&corrupt).unwrap()).is_none());
+}
+
+#[test]
+#[cfg(not(feature = "debug-proxies"))]
+fn freight_does_not_duplicate_on_live_transfer_reload_or_destruction() {
+    use alife_fnv::logistics::{count, Catalog, Commodity as C, Goods};
+    let mut w = World::new(0);
+    w.configure_commodities(&Catalog::from([
+        (C::Stimpak, 0x15169),
+        (C::Ammo556, 0x4240),
+    ]));
+    // Stage a bounded manifest on an existing leg. All subsequent moves
+    // must conserve actual transferred units, not assume a full delivery.
+    let mut json = serde_json::to_value(&w).unwrap();
+    json["ledger"]["shipments"][1]["stimpak"] = 2.into();
+    json["ledger"]["depots"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("stimpak");
+    w = World::restore(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(w.begin_stop(1));
+    let original = w.shipment(1).unwrap().clone();
+    w.advance_with_stop(5, Some(1));
+    assert_eq!(&original, w.shipment(1).unwrap());
+    assert_eq!(count(&w.extra_delivery(1, 0), C::Stimpak), 2);
+    let delivered = Goods::from([(C::Stimpak, 1)]);
+    assert!(w.live_arrival_goods(1, 0, &delivered, 0));
+    assert_eq!(count(w.shipment(1).unwrap(), C::Stimpak), 1);
+    assert_eq!(count(w.depot(1).unwrap(), C::Stimpak), 1);
+    assert!(!w.live_arrival_goods(1, 0, &delivered, 0));
+    w = World::restore(&w.snapshot()).unwrap();
+    w.limit_freight(1, C::Stimpak, 0);
+    w.limit_freight(1, C::Stimpak, 1);
+    assert_eq!(count(w.shipment(1).unwrap(), C::Stimpak), 0);
+    w.destroy_party(1, 6);
+    assert!(w.shipment(1).unwrap().is_empty());
+    assert!(World::restore(&w.snapshot()).is_some());
+}

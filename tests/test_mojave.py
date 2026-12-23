@@ -352,7 +352,7 @@ class Graph(unittest.TestCase):
             with zipfile.ZipFile(src, "w") as out:
                 for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
                     root = "NVForever/CodeMods/" + name + "/"
-                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.15.0"')
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.16.0"')
                     out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
             with zipfile.ZipFile(src, "a") as out:
                 out.writestr("NVForever/CodeMods/alife-fnv/config.toml", "[debug_markers]\ntype=\"bool\"\ndefault=false")

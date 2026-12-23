@@ -85,6 +85,20 @@ pub fn apply(_: &[SimAgentSnapshot], request: Request) -> Result<Reply, String> 
     Ok(reply)
 }
 
+/// Replace the near-player view cache. The strategic simulation retains
+/// every other party; a diagnostic staging request may retain its staged pose.
+#[cfg(not(feature = "debug-proxies"))]
+pub fn sync_window(rows: Vec<Projection>, staged: u16) {
+    VIRTUAL.with_borrow_mut(|table| {
+        table.retain(|&id, _| id < 16 && staged & (1 << id) != 0);
+        for row in rows {
+            table.insert(row.id, row.pos);
+        }
+    });
+}
+#[cfg(feature = "debug-proxies")]
+pub fn sync_window(_: Vec<Projection>, _: u16) {}
+
 pub const CORE: &str = "alife-fnv";
 pub const PATROLS: &str = "alife-patrols";
 pub const RAIDERS: &str = "alife-raiders";

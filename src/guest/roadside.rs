@@ -10,6 +10,7 @@ use nvforever_codemod::{
     },
 };
 
+pub(super) mod freight;
 mod market;
 mod navigation;
 mod quartermaster;
@@ -481,6 +482,7 @@ struct Stop {
     actor_cell: u32,
     probes: u8,
     supplies: Supplies,
+    freight: freight::Freight,
     market: Option<market::Market>,
     trade_faulted: bool,
     restore_stock: Option<crate::warehouse::MerchantStock>,
@@ -941,6 +943,10 @@ impl Stop {
                     self.supplies.load(id);
                 }
                 self.supplies.sync();
+                if self.supplies.bound() && self.restore_stock.is_none() && !self.trade_faulted {
+                    self.freight.bind(w, self.id, id);
+                    self.freight.observe(w, self.id, id);
+                }
                 if first && self.supplies.bound() {
                     self.capture_stock(w);
                 }
@@ -959,12 +965,13 @@ impl Stop {
             return;
         }
         if let Some(id) = self.trader.live.filter(|&id| !refs::is_disabled(id)) {
-            if let Some(stock) = warehouse::capture(
+            if let Some(mut stock) = warehouse::capture(
                 id,
                 self.kit[0],
                 self.supplies.water,
                 self.reserve_ids.as_deref(),
             ) {
+                freight::subtract_from_personal(w, self.id, &mut stock);
                 w.set_merchant_stock(self.id, stock);
             } else {
                 log::write(
@@ -1123,6 +1130,7 @@ impl Stop {
                 return Ok(true);
             }
             let old = w.parties[self.id].cargo;
+            let old_goods = w.shipment(self.id).cloned().unwrap_or_default();
             if !w.live_departure(self.id) {
                 return Ok(true);
             }
@@ -1130,6 +1138,9 @@ impl Stop {
                 let new = w.parties[self.id].cargo.saturating_sub(old);
                 let loaded = self.supplies.restock(new);
                 w.refund_live_load(self.id, new - loaded);
+                self.freight
+                    .restock(w, self.id, self.trader.live, &old_goods);
+                self.capture_stock(w);
             }
             self.hub_until = None;
             self.walk = navigation::Walk::default();
@@ -1152,7 +1163,13 @@ impl Stop {
                     0
                 };
                 let dwell = settings::get().hub_steps;
-                w.live_arrival(self.id, transferred, dwell);
+                let want = w.extra_delivery(self.id, transferred);
+                let extra = self
+                    .trader
+                    .live
+                    .map_or_else(Goods::new, |actor| self.freight.unload(actor, &want));
+                w.live_arrival_goods(self.id, transferred, &extra, dwell);
+                self.capture_stock(w);
                 self.hub_until = Some(w.cursor.saturating_add(dwell));
                 self.feedback = format!(
                     "loitering at {} for {} game minutes",
@@ -1879,6 +1896,7 @@ impl Lane {
             actor_cell,
             probes: 2,
             supplies: Supplies::new(t, w.parties[id].cargo),
+            freight: freight::Freight::default(),
             activated: false,
             market: None,
             trade_faulted: false,
@@ -1932,6 +1950,21 @@ impl Roadside {
         }
     }
 
+    /// Diagnostic requests need a single pose even outside the natural
+    /// window. A staged pose must not be overwritten before promotion.
+    pub fn requested(&self, id: usize) -> bool {
+        map::live_slot(id)
+            && self.lanes[Self::index(id)]
+                .request
+                .is_some_and(|(i, _)| i == id)
+    }
+    pub fn staged_mask(&self) -> u16 {
+        self.lanes
+            .iter()
+            .filter_map(|l| l.request)
+            .filter(|&(_, n)| n > 0)
+            .fold(0, |mask, (id, _)| mask | (1 << id))
+    }
     pub fn held_mask(&self) -> u16 {
         self.lanes
             .iter()

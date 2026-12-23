@@ -61,6 +61,7 @@ struct Session {
 }
 
 thread_local! {
+    static LOGISTICS_ID: Cell<u32> = const {Cell::new(0)};
     static GATES_ID: Cell<u32> = const {Cell::new(0)};
     static MODULES_ID: Cell<u32> = const {Cell::new(0)};
     static ATLAS_ID: Cell<u32> = const { Cell::new(0) };
@@ -187,6 +188,18 @@ impl CodeModV03 for Mojave {
             )
             .map_err(|e| e.message)
         };
+        LOGISTICS_ID.set(
+            script::register(
+                "ALife_Logistics",
+                &[script::Param {
+                    name: "hub".into(),
+                    kind: script::ParamType::Int,
+                    optional: true,
+                }],
+                script::ParamType::Text,
+            )
+            .map_err(|e| e.message)?,
+        );
         GATES_ID.set(
             script::register(
                 "ALife_Gates",
@@ -319,6 +332,17 @@ impl CodeModV03 for Mojave {
     }
 
     fn call_function(id: u32, args: &[Value], _: &CallCtx) -> Result<Value, String> {
+        if id == LOGISTICS_ID.get() {
+            let town = args
+                .first()
+                .and_then(Value::as_int)
+                .map(|i| usize::try_from(i).unwrap_or(usize::MAX));
+            return Ok(Value::Text(SESSION.with_borrow(|s| {
+                s.world
+                    .as_ref()
+                    .map_or_else(|| s.status(), |w| w.logistics_report(town))
+            })));
+        }
         if id == GATES_ID.get() {
             return SESSION.with_borrow_mut(|s| {
                 let Some(w) = s.world.as_mut() else {
@@ -479,7 +503,7 @@ impl CodeModV03 for Mojave {
                 let reserve = w.merchant_stock(i).and_then(|s|s.reserve.as_ref()).map_or_else(String::new, |r|format!(" | {} reserved issue items",r.values().sum::<u32>()));
                 Ok(Value::Text(format!("{} {:?}{supply} | {} to {} | {}/{} | cargo {} | road risk {}/10 | destination stock {}/{} | road {} | size {} | capacity {}{reserve}{}",
                     Formation::of(i).label(), p.role, TOWNS[from].0, TOWNS[to].0, p.progress, p.duration(),
-                    p.cargo,w.risk[p.road],w.stock[to],CAP,p.road,party_size(i),cargo_capacity(i),w.convoy_report(i))))
+                    p.cargo,w.risk[p.road],w.stock[to],CAP,p.road,party_size(i),cargo_capacity(i),w.convoy_report(i)+&w.freight_report(i))))
             });
         }
         Ok(Value::Text(SESSION.with_borrow(Session::status)))
@@ -597,6 +621,7 @@ impl Session {
         };
         if first {
             self.survey.configure(w);
+            w.configure_commodities(&roadside::freight::catalog());
         }
         let changed = now > w.cursor;
         if first || changed {
@@ -627,6 +652,87 @@ impl Session {
         self.elapsed = 0.0;
         let fraction = (time - w.cursor as f64).clamp(0.0, 1.0) as f32;
         let scale = game_time::time_scale();
+        // The standard build has no WorldSim population and no distant
+        // worker RPC. Coordinates are derived directly from the baked trails.
+        // Only a bounded nearby window (or one explicit test request) is
+        // eligible to become real native actors.
+        if !cfg!(feature = "debug-proxies") {
+            let before = w.clone();
+            self.survey.sample(false);
+            let player = nvforever_codemod::refs::player();
+            let here = if matches!(
+                script::call("GetParentWorldspace", Some(player), &[]),
+                Ok(Value::Form(WASTELAND_NV))
+            ) {
+                nvforever_codemod::refs::position(player).ok()
+            } else {
+                None
+            };
+            let debug = settings::get().debug;
+            let mut nearby = Vec::new();
+            let mut markers = Vec::new();
+            for (id, p) in w.parties.iter().enumerate() {
+                if self.road.held(id) || w.locked(id) || w.inactive(id) {
+                    continue;
+                }
+                let baked = self.survey.projection(*p, fraction);
+                let [x, y] = baked
+                    .map(|(pos, _, _)| [pos[0], pos[1]])
+                    .unwrap_or_else(|| p.position(fraction));
+                let requested = self.road.requested(id);
+                let near = here.is_some_and(|v| (v.x - x).hypot(v.y - y) <= fleet::STREAM_OUT);
+                let eligible = map::live_slot(id) && (requested || (near && w.can_stop(id)));
+                if !eligible && !debug {
+                    continue;
+                }
+                if self.road.suppress(id, [x, y], w.can_stop(id)) && !requested {
+                    continue;
+                }
+                let (pos, dest, length) = if let Some(data) = baked {
+                    data
+                } else {
+                    if id >= 12 {
+                        continue;
+                    }
+                    let (from, to) = p.endpoints();
+                    let z = spatial_query::sample_terrain_height(x, y)
+                        .filter(|z| z.is_finite())
+                        .unwrap_or(8370.);
+                    let [tx, ty] = center(to);
+                    let [sx, sy] = center(from);
+                    ([x, y, z], [tx, ty, z], (tx - sx).hypot(ty - sy))
+                };
+                let (from, to) = p.endpoints();
+                let row = || fleet::Projection {
+                    id,
+                    pos,
+                    dest,
+                    speed: (length * scale / (600. * f32::from(p.duration()))).clamp(0., 2000.),
+                    label: format!("{:?} {from}->{to} cargo={}", p.role, p.cargo),
+                };
+                if eligible {
+                    nearby.push(row());
+                }
+                if debug {
+                    markers.push(row());
+                }
+            }
+            self.traffic.window(nearby, self.road.staged_mask());
+            let agents = self.traffic.visible(&[]);
+            self.road.tick(w, &agents, &self.survey, fraction);
+            self.markers.sync(&markers);
+            self.traffic.strategic(w);
+            self.active = (0..w.parties.len())
+                .filter(|&id| !w.locked(id) && !w.inactive(id) && !self.road.held(id))
+                .count();
+            if first || changed || dispatched || before != *w {
+                self.save();
+            }
+            if first {
+                log::write(log::Level::Info, &self.status());
+            }
+            return;
+        }
         let local = fleet::snapshots();
         let agents = self.traffic.visible(&local);
         for a in agents.iter().filter(|a| w.locked(a.id) || w.inactive(a.id)) {

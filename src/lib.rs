@@ -1,6 +1,8 @@
 //! Deterministic strategic simulation. Only the Wasm adapter calls NVForever.
 pub mod atlas;
+pub mod logistics;
 pub mod map;
+use logistics::{Catalog, Commodity, Goods, Ledger, SUPPLEMENTAL};
 pub mod routes;
 pub mod trade;
 pub mod warehouse;
@@ -149,7 +151,10 @@ pub struct Stats {
 pub struct World {
     version: u8,
     cursor: u64,
+    // Legacy water views for save/API compatibility; all mutations run through the ledger.
     stock: [u8; TOWNS.len()],
+    #[serde(default, skip_serializing_if = "Ledger::water_only")]
+    ledger: Ledger,
     risk: [u8; ROADS.len()],
     traffic: [u8; ROADS.len()],
     parties: [Party; PARTY_COUNT],
@@ -247,8 +252,9 @@ impl Default for Network {
 impl World {
     pub fn new(cursor: u64) -> Self {
         use Role::*;
-        Self {
+        let mut w = Self {
             version: 1,
+            ledger: Ledger::default(),
             cursor,
             stock: [24, 8, 36, 6, 9, 30, 12, 12, 16, 16, 16, 16, 16, 16, 24],
             risk: [
@@ -291,6 +297,150 @@ impl World {
             hub_imports: [0; 2],
             network: Network::default(),
             accounts: Accounts::default(),
+        };
+        w.ledger = Ledger::legacy(w.stock, &w.parties);
+        w
+    }
+    pub fn configure_commodities(&mut self, catalog: &Catalog) {
+        if !cfg!(feature = "debug-proxies") {
+            self.ledger.configure(catalog);
+        }
+    }
+    pub fn commodity_catalog(&self) -> &Catalog {
+        &self.ledger.catalog
+    }
+    pub fn depot(&self, town: usize) -> Option<&Goods> {
+        self.ledger.depots.get(town)
+    }
+    pub fn shipment(&self, id: usize) -> Option<&Goods> {
+        self.ledger.shipments.get(id)
+    }
+    pub fn freight_report(&self, id: usize) -> String {
+        self.shipment(id).map_or_else(String::new, |goods| {
+            format!(" | freight {}", logistics::report(goods))
+        })
+    }
+    pub fn logistics_report(&self, town: Option<usize>) -> String {
+        if let Some(i) = town {
+            return self.depot(i).map_or_else(
+                || "Use ALife_Logistics 0 through 14".into(),
+                |goods| format!("{} | {}", TOWNS[i].0, logistics::report(goods)),
+            );
+        }
+        let mut lines = vec![format!(
+            "{} strategic commodities | Water delivered {} lost {}",
+            self.ledger.catalog.len(),
+            self.stats.delivered,
+            self.stats.stolen
+        )];
+        for (&g, f) in &self.ledger.flow {
+            lines.push(format!(
+                "{} loaded {} delivered {} lost {} | made {} used {}",
+                g.label(),
+                f.loaded,
+                f.delivered,
+                f.lost,
+                f.produced,
+                f.consumed
+            ));
+        }
+        lines.join(" | ")
+    }
+    fn water_stock(&mut self, town: usize, n: u8) {
+        logistics::set(&mut self.ledger.depots[town], Commodity::Water, n.into());
+        self.stock[town] = n;
+    }
+    fn water_cargo(&mut self, id: usize, n: u8) {
+        if id < 6 {
+            logistics::set(&mut self.ledger.shipments[id], Commodity::Water, n.into());
+        }
+        self.parties[id].cargo = n;
+    }
+    fn sync_water(&mut self, id: usize, town: usize) {
+        self.stock[town] = logistics::count(&self.ledger.depots[town], Commodity::Water) as u8;
+        self.parties[id].cargo =
+            logistics::count(&self.ledger.shipments[id], Commodity::Water) as u8;
+    }
+    pub fn withdraw_water(&mut self, town: usize, n: u8) {
+        self.water_stock(town, self.stock[town].saturating_sub(n));
+    }
+    pub fn limit_freight(&mut self, id: usize, g: Commodity, left: u16) {
+        if g == Commodity::Water || id >= 6 {
+            return;
+        }
+        let old = logistics::count(&self.ledger.shipments[id], g);
+        self.ledger.lose(id, g, old.saturating_sub(left));
+    }
+    pub fn extra_delivery(&self, id: usize, water: u8) -> Goods {
+        let mut out = Goods::new();
+        if id >= 6 {
+            return out;
+        }
+        let town = self.parties[id].endpoints().1;
+        let slot = Self::convoy_slot(id).filter(|_| self.through(id));
+        let mut budget = slot.map_or(u32::MAX, |s| {
+            self.accounts.town[town]
+                .min(4096 - self.accounts.convoy[s])
+                .saturating_sub(u32::from(water) * SELL_PRICE)
+        });
+        for &g in &SUPPLEMENTAL {
+            let (_, price) = g.prices();
+            let qty = logistics::count(&self.ledger.shipments[id], g)
+                .min(
+                    (g.depot_cap() * 3 / 4)
+                        .saturating_sub(logistics::count(&self.ledger.depots[town], g)),
+                )
+                .min((budget / price).min(u16::MAX.into()) as u16);
+            if qty > 0 {
+                out.insert(g, qty);
+                budget -= u32::from(qty) * price;
+            }
+        }
+        out
+    }
+    fn load_extras(&mut self, id: usize, town: usize) {
+        if id >= 6 {
+            return;
+        }
+        let slot = Self::convoy_slot(id).filter(|_| self.through(id));
+        for &g in &SUPPLEMENTAL {
+            if !self.ledger.catalog.contains_key(&g) {
+                continue;
+            }
+            let (price, _) = g.prices();
+            let budget = slot.map_or(u32::MAX, |s| {
+                self.accounts.convoy[s].min(4096 - self.accounts.town[town])
+            });
+            let qty = logistics::count(&self.ledger.depots[town], g)
+                .saturating_sub(g.depot_cap() / 3)
+                .min(
+                    g.cargo_cap(id)
+                        .saturating_sub(logistics::count(&self.ledger.shipments[id], g)),
+                )
+                .min((budget / price).min(u16::MAX.into()) as u16);
+            if qty == 0 {
+                continue;
+            }
+            self.ledger.load(id, town, g, qty);
+            if let Some(s) = slot {
+                self.accounts.convoy[s] -= u32::from(qty) * price;
+                self.accounts.town[town] += u32::from(qty) * price;
+            }
+        }
+    }
+    pub fn refund_extra_load(&mut self, id: usize, g: Commodity, amount: u16) {
+        if id >= 6 || g == Commodity::Water {
+            return;
+        }
+        let town = self.parties[id].endpoints().0;
+        let qty = amount
+            .min(logistics::count(&self.ledger.shipments[id], g))
+            .min(g.depot_cap() - logistics::count(&self.ledger.depots[town], g));
+        self.ledger.refund(id, town, g, qty);
+        if let Some(s) = Self::convoy_slot(id).filter(|_| self.through(id)) {
+            let price = u32::from(qty) * g.prices().0;
+            self.accounts.town[town] = self.accounts.town[town].saturating_sub(price);
+            self.accounts.convoy[s] = (self.accounts.convoy[s] + price).min(4096);
         }
     }
     fn convoy_slot(id: usize) -> Option<usize> {
@@ -455,6 +605,7 @@ impl World {
             self.choose_corridor(id);
             if let Some(p) = self.convoy_seed(id) {
                 self.parties[id] = p;
+                self.water_cargo(id, p.cargo);
             }
         }
     }
@@ -571,8 +722,13 @@ impl World {
                 }
             }
         }
-        let w: Self = serde_json::from_value(data).ok()?;
-        if w.version != 1
+        let legacy_ledger = data.get("ledger").is_none();
+        let mut w: Self = serde_json::from_value(data).ok()?;
+        if legacy_ledger {
+            w.ledger = Ledger::legacy(w.stock, &w.parties);
+        }
+        if !w.ledger.valid(&w.stock, &w.parties, &w.replacement_at)
+            || w.version != 1
             || w.veteran_hops > 12
             || w.accounts
                 .town
@@ -658,7 +814,12 @@ impl World {
         if !live_slot(id) || self.inactive(id) {
             return;
         }
-        self.parties[id].cargo = 0;
+        self.water_cargo(id, 0);
+        if id < 6 {
+            for g in SUPPLEMENTAL {
+                self.ledger.lose(id, g, u16::MAX);
+            }
+        }
         if let Some(stock) = self.merchant_stock.get_mut(id) {
             *stock = None;
         }
@@ -683,8 +844,10 @@ impl World {
         let cargo = self.stock[town]
             .saturating_sub(RESERVE)
             .min(cargo_capacity(id));
-        self.stock[town] -= cargo;
+        self.withdraw_water(town, cargo);
         self.parties[id] = Party { cargo, ..seed };
+        self.water_cargo(id, cargo);
+        self.load_extras(id, town);
         if id == 15 {
             self.veteran_hops = 0;
         }
@@ -723,8 +886,7 @@ impl World {
     /// back cannot inflate either the shipment or the town's stock.
     pub fn remaining_shipment(&mut self, id: usize, units: u8) {
         if self.visited.get(id) == Some(&true) {
-            let p = &mut self.parties[id];
-            p.cargo = p.cargo.min(units);
+            self.water_cargo(id, self.parties[id].cargo.min(units));
         }
     }
 
@@ -748,13 +910,13 @@ impl World {
     fn step(&mut self, held: u16) {
         if self.cursor.is_multiple_of(6) {
             // Net hourly production at suppliers and consumption at customers.
-            for (s, delta) in self
-                .stock
-                .iter_mut()
-                .zip([2, -1, 2, -1, -1, 3, -1, -1, 1, 1, 1, 1, 1, 1, 2])
+            for (town, delta) in [2, -1, 2, -1, -1, 3, -1, -1, 1, 1, 1, 1, 1, 1, 2]
+                .into_iter()
+                .enumerate()
             {
-                *s = s.saturating_add_signed(delta).min(CAP);
+                self.water_stock(town, self.stock[town].saturating_add_signed(delta).min(CAP));
             }
+            self.ledger.hourly();
             if self.has_corridor() {
                 // Local economic income/expenses slowly restore a working
                 // balance, preventing finite initial funds from halting trade.
@@ -794,7 +956,8 @@ impl World {
             }
             p.progress += 1;
             if p.progress == p.duration() {
-                self.arrive(id, u8::MAX);
+                let extra = self.extra_delivery(id, self.delivery_amount(id));
+                self.arrive(id, u8::MAX, &extra);
                 if (id >= 12 || self.through(id)) && !cfg!(feature = "debug-proxies") {
                     self.hub_until[id] =
                         self.cursor
@@ -805,13 +968,15 @@ impl World {
         self.encounters(held);
     }
 
-    fn arrive(&mut self, id: usize, limit: u8) {
+    fn arrive(&mut self, id: usize, limit: u8, extra: &Goods) {
         let amount = self.delivery_amount(id).min(limit);
         let through = self.through(id);
-        let p = &mut self.parties[id];
-        let town = p.endpoints().1;
-        self.stock[town] += amount;
-        p.cargo -= amount;
+        let town = self.parties[id].endpoints().1;
+        if id < 6 {
+            self.ledger
+                .unload(id, town, Commodity::Water, amount.into());
+            self.sync_water(id, town);
+        }
         self.stats.delivered = self.stats.delivered.saturating_add(amount.into());
         if let Some(slot) = Self::convoy_slot(id) {
             self.hub_imports[slot] = self.hub_imports[slot].saturating_add(amount.into());
@@ -819,6 +984,24 @@ impl World {
                 let payment = u32::from(amount) * SELL_PRICE;
                 self.accounts.town[town] -= payment;
                 self.accounts.convoy[slot] += payment;
+            }
+        }
+        // Recalculate the allowed lot using the post-water account balance;
+        // only the actually removed stacks may credit the destination.
+        let allowed = self.extra_delivery(id, 0);
+        for (&g, &want) in extra {
+            if g == Commodity::Water {
+                continue;
+            }
+            let qty = want.min(logistics::count(&allowed, g));
+            if qty == 0 {
+                continue;
+            }
+            self.ledger.unload(id, town, g, qty);
+            if let Some(slot) = Self::convoy_slot(id).filter(|_| through) {
+                let pay = u32::from(qty) * g.prices().1;
+                self.accounts.town[town] -= pay;
+                self.accounts.convoy[slot] += pay;
             }
         }
         if self.retail.enabled && amount > 0 {
@@ -844,6 +1027,15 @@ impl World {
     }
 
     pub fn live_arrival(&mut self, id: usize, transferred: u8, dwell_steps: u64) -> bool {
+        self.live_arrival_goods(id, transferred, &Goods::new(), dwell_steps)
+    }
+    pub fn live_arrival_goods(
+        &mut self,
+        id: usize,
+        transferred: u8,
+        extra: &Goods,
+        dwell_steps: u64,
+    ) -> bool {
         if !live_slot(id)
             || self.inactive(id)
             || self.parties[id].progress == self.parties[id].duration()
@@ -851,7 +1043,7 @@ impl World {
             return false;
         }
         self.parties[id].progress = self.parties[id].duration();
-        self.arrive(id, transferred);
+        self.arrive(id, transferred, extra);
         self.hub_until[id] = self.cursor.saturating_add(dwell_steps.min(12));
         true
     }
@@ -875,11 +1067,12 @@ impl World {
             return;
         }
         let through = self.through(id);
-        let p = &mut self.parties[id];
-        let amount = amount.min(p.cargo);
-        p.cargo -= amount;
-        let town = p.endpoints().0;
-        self.stock[town] = self.stock[town].saturating_add(amount).min(CAP);
+        let amount = amount.min(self.parties[id].cargo);
+        let town = self.parties[id].endpoints().0;
+        let amount = amount.min(CAP - self.stock[town]);
+        self.ledger
+            .refund(id, town, Commodity::Water, amount.into());
+        self.sync_water(id, town);
         if let Some(slot) = Self::convoy_slot(id) {
             self.hub_exports[slot] = self.hub_exports[slot].saturating_sub(amount.into());
             if through {
@@ -944,6 +1137,7 @@ impl World {
                         -1
                     };
                     demand * i32::from(self.stock[dest]) - 3 * risk - traffic
+                        + self.ledger.route_hint(id, dest)
                         + if self.network.costs[r] != 0 { 4 } else { 0 }
                 }
                 Role::Patrol => {
@@ -1025,8 +1219,8 @@ impl World {
             Role::Caravan => {
                 self.visited[id] = false;
                 let amount = available.min(cargo_capacity(id) - p.cargo);
-                self.stock[town] -= amount;
-                p.cargo += amount;
+                self.ledger.load(id, town, Commodity::Water, amount.into());
+                self.sync_water(id, town);
                 if let Some(slot) = Self::convoy_slot(id) {
                     self.hub_exports[slot] = self.hub_exports[slot].saturating_add(amount.into());
                     if through {
@@ -1035,6 +1229,7 @@ impl World {
                         self.accounts.town[town] += payment;
                     }
                 }
+                self.load_extras(id, town);
                 self.traffic[next] = (self.traffic[next] + 3).min(10);
             }
             Role::Patrol => {
@@ -1042,12 +1237,18 @@ impl World {
                 if let Some(short) = self.short.get_mut(id - 6) {
                     *short = self.stock[town] == 0;
                     if !*short {
-                        self.stock[town] -= 1;
+                        self.withdraw_water(town, 1);
                     }
                 }
                 let ranger_short = id >= 12 && self.stock[town] == 0;
                 if id >= 12 && !ranger_short {
-                    self.stock[town] -= 1;
+                    self.withdraw_water(town, 1);
+                }
+                if matches!(
+                    Formation::of(id),
+                    Formation::NcrPatrol | Formation::PatrolRanger | Formation::VeteranRanger
+                ) {
+                    self.ledger.provision_patrol(town);
                 }
                 let reduction = if ranger_short || self.short.get(id - 6) == Some(&true) {
                     0
@@ -1087,17 +1288,21 @@ impl World {
                 let p = &mut self.parties[id];
                 p.reverse = !p.reverse;
                 p.progress = p.duration() - p.progress;
-            } else if let Some((_, victim)) = self.parties.iter_mut().enumerate().find(|(i, p)| {
+            } else if let Some((victim, _)) = self.parties.iter().enumerate().find(|(i, p)| {
                 held & (1 << *i) == 0
                     && unavailable.get(*i).is_none_or(|&n| n == 0)
                     && !(locked && (*i == 1 || (*i == 3 && corridor_available)))
                     && close(p)
-                    && p.cargo > 0
+                    && (p.cargo > 0 || self.ledger.shipments.get(*i).is_some_and(|m| !m.is_empty()))
             }) {
-                let taken = victim.cargo.min(3);
-                victim.cargo -= taken;
-                self.stats.stolen = self.stats.stolen.saturating_add(taken.into());
                 *risk = (*risk + 4).min(10);
+                let taken = self.parties[victim].cargo.min(3);
+                if taken > 0 {
+                    self.water_cargo(victim, self.parties[victim].cargo - taken);
+                    self.stats.stolen = self.stats.stolen.saturating_add(taken.into());
+                } else if let Some((&g, _)) = self.ledger.shipments[victim].iter().next() {
+                    self.ledger.lose(victim, g, 3);
+                }
             } else {
                 continue;
             }

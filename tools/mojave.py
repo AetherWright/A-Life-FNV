@@ -1032,8 +1032,8 @@ def personalize(template, dest, lanes):
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.15.0":
-            raise ValueError("use the original 0.15.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.16.0":
+            raise ValueError("use the original 0.16.0 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -1066,7 +1066,7 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.15.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.16.0 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
@@ -1112,7 +1112,7 @@ def main():
         if cursor > len(data) or not count:
             parser.error("invalid or empty lane data")
         args.out.mkdir(exist_ok=True, parents=True)
-        output = args.out / "ALife-FNV-0.15.0-local.zip"
+        output = args.out / "ALife-FNV-0.16.0-local.zip"
         personalize(args.template, output, data)
         print(f"Reused {count} baked lanes and {cells} indexed cells from {args.reuse_roads}")
         print(output)
@@ -1135,6 +1135,7 @@ def main():
     for i, attempts in graph["ranger"]["attempts"].items():
         if i not in graph["ranger"]["lanes"]:
             print("Ranger lane",i,attempts,flush=True)
+    print("Strategic commodity catalog", {row["role"]: f"{row['id']:08X}" for slot,row in graph["forms"].items() if int(slot) in (2,3,8,9,11,12,13)}, flush=True)
     print("Verified local form IDs", {row["role"]: f"{row['id']:08X}" for row in graph["forms"].values()})
     for i, attempts in graph["attempts"].items():
         if len(attempts) > 1:
@@ -1152,7 +1153,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.15.0-local.zip"
+            output = args.out / "ALife-FNV-0.16.0-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return

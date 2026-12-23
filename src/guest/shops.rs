@@ -249,9 +249,9 @@ impl Shops {
             if claim == 0 {
                 continue;
             }
-            let stock = &mut w.stock[RETAIL_TOWNS[i]];
+            let stock = w.stock[RETAIL_TOWNS[i]];
             let vendor = &SHOPS[i];
-            let qty = claim.min(*stock);
+            let qty = claim.min(stock);
             let outcome = if qty == 0 {
                 Err("depot empty")
             } else {
@@ -262,7 +262,7 @@ impl Shops {
             };
             self.last = match outcome {
                 Ok(n) => {
-                    *stock -= n;
+                    w.withdraw_water(RETAIL_TOWNS[i], n);
                     w.retail.sent[i] = w.retail.sent[i].saturating_add(n.into());
                     format!("{} received {n}", vendor.name)
                 }

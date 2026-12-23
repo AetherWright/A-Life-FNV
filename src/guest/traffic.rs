@@ -63,6 +63,9 @@ pub(super) struct Traffic([Group; 3]);
 
 impl Traffic {
     pub fn discover(&mut self) {
+        if !cfg!(feature = "debug-proxies") {
+            return;
+        }
         let exports = mod_interop::list_mod_exports(None);
         for (module, group) in GROUPS.into_iter().zip(&mut self.0).skip(1) {
             if exports
@@ -74,7 +77,32 @@ impl Traffic {
         }
     }
 
+    pub fn strategic(&mut self, w: &World) -> usize {
+        for g in &mut self.0 {
+            g.active = 0;
+        }
+        for id in 0..w.parties.len() {
+            if w.locked(id) || w.inactive(id) {
+                continue;
+            }
+            let index = match fleet::owner(id) {
+                Some(CORE) => 0,
+                Some(PATROLS) => 1,
+                Some(RAIDERS) => 2,
+                _ => continue,
+            };
+            self.0[index].active += 1;
+        }
+        self.0.iter().map(|g| g.active).sum()
+    }
+    pub fn window(&mut self, rows: Vec<Projection>, staged: u16) {
+        fleet::sync_window(rows, staged);
+    }
     pub fn report(&self) -> String {
+        if !cfg!(feature = "debug-proxies") {
+            return format!("Caravans/core {} virtual | Patrols {} virtual | Raiders {} virtual | {} nearby projections | WorldSim gameplay 0",
+                self.0[0].active, self.0[1].active, self.0[2].active, fleet::views(&[]).len());
+        }
         let local: usize = self
             .0
             .iter()
@@ -112,6 +140,7 @@ impl Traffic {
     }
 
     pub fn visible(&mut self, local: &[SimAgentSnapshot]) -> Vec<Agent> {
+        #[cfg(feature = "debug-proxies")]
         let mut result = Vec::new();
         let own = fleet::views(local);
         #[cfg(not(feature = "debug-proxies"))]
@@ -123,6 +152,20 @@ impl Traffic {
         } else {
             None
         };
+        #[cfg(not(feature = "debug-proxies"))]
+        {
+            own.into_iter()
+                .filter(|v| map::live_slot(v.id))
+                .map(|v| Agent {
+                    id: v.id,
+                    pos: fleet::point(v.pos),
+                    online: player
+                        .is_some_and(|p| (p.x - v.pos[0]).hypot(p.y - v.pos[1]) <= fleet::PRELOAD),
+                    helper: None,
+                })
+                .collect()
+        }
+        #[cfg(feature = "debug-proxies")]
         for (role, group) in GROUPS.into_iter().zip(&mut self.0).take(2) {
             // Raiders have no live stop yet, so no snapshot transfer is needed.
             let helper = group.helper;
@@ -160,6 +203,7 @@ impl Traffic {
                 }
             }
         }
+        #[cfg(feature = "debug-proxies")]
         result
     }
 

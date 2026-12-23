@@ -15,6 +15,7 @@ owners = {}
 workers = {}
 exports = []
 unreachable = set()
+rpc_calls = []
 road = Road()
 agents = {}
 saved = {}
@@ -61,6 +62,7 @@ def update(handle, pos, route, speed, payload, owner=CORE):
 
 
 def script(name, params, result):
+    if name=="ALife_Logistics": return 23
     if name=="ALife_Atlas": return 22
     if name=="ALife_Approach":
         return 21
@@ -108,6 +110,7 @@ def bindings(owner):
 
 
 def rpc(target, fn, data):
+    rpc_calls.append((target,fn))
     if target in unreachable:
         return record(code="failed",message="offline")
     assert target in workers and len(data)<=8192
@@ -231,6 +234,99 @@ if "--quarry" in sys.argv:
     print(f"Quarry original reference gate and reload passed. Peak shared fuel = {max(fuel):,}")
     sys.exit(0)
 
+
+# Real component with a verified multi-commodity catalog. The mock has no
+# WorldSim capacity; the helper modules may be unavailable entirely.
+if "--freight" in sys.argv:
+    import math
+    ctx=record(calling_ref=None,self_ref=None,unit="console")
+    def cmd(n,arg=None):
+        return invoke("call-function",n,[] if arg is None else [Variant("int",arg)],ctx).payload
+    def tick(n=1):
+        for _ in range(n): event("tick",0.5)
+    def world(): return json.loads(saved["mojave"])
+    def install_fixture():
+        # Bound, valid cargo already in transit. Seed destination demand and
+        # debit the origin so the handoff can be tested in isolation.
+        j=world()
+        assert len(j["ledger"]["catalog"])==7,j["ledger"]["catalog"]
+        for good,qty in [("ammo9mm",6),("stimpak",2)]:
+            j["ledger"]["shipments"][0][good]=qty
+            j["ledger"]["depots"][0][good]-=qty
+            j["ledger"]["depots"][1].pop(good,None)
+        saved["mojave"]=json.dumps(j).encode()
+        event("game-loaded"); tick()
+    limit=0
+    unreachable.update([PATROLS,RAIDERS])
+    road.market_test=True
+    road.mojave=False
+    event("new-game"); tick()
+    assert "7 strategic commodities" in cmd(23),cmd(23)
+    assert "0 nearby projections" in cmd(19) and "WorldSim gameplay 0" in cmd(19)
+    before=world()["cursor"]
+    days=1.0
+    tick(20)
+    assert world()["cursor"]>before and not agents and serial==0 and not rpc_calls
+    assert "0 nearby projections" in cmd(19)
+    days=0.0
+    event("new-game");tick()
+    install_fixture()
+    assert "ammo9mm" in world()["ledger"]["shipments"][0]
+    assert "queued" in cmd(9,0),cmd(7)
+    road.mojave=True
+    road.terrain=8364.
+    tick(5)
+    actor=road.trader
+    assert actor in road.actors and not agents,cmd(7)
+    assert road.merchant_stocks[actor][0x8ED03]==30,road.merchant_stocks[actor]
+    event("before-save")
+    personal=world()["merchant_stock"][0]["goods"]["584963"] # 0008ED03
+    assert personal==24,personal
+    road.merchant_stocks[actor][0x8ED03]-=2
+    tick(2);event("before-save")
+    assert world()["ledger"]["shipments"][0]["ammo9mm"]==4
+    road.merchant_stocks[actor][0x8ED03]+=3
+    tick(2);event("before-save")
+    assert world()["ledger"]["shipments"][0]["ammo9mm"]==4
+    j=world()
+    saved_total=road.merchant_stocks[actor][0x8ED03]
+    assert j["merchant_stock"][0]["goods"]["584963"]==27
+    # Reset only the diagnostic once-per-leg flag to exercise restoration
+    # of this same consignment without simulating another departure.
+    j["visited"][0]=False
+    saved["mojave"]=json.dumps(j).encode()
+    road.mojave=False
+    event("game-loaded");tick()
+    assert not road.actors and not agents
+    assert "queued" in cmd(9,0)
+    road.mojave=True;tick(5)
+    assert road.merchant_stocks[road.trader][0x8ED03]==saved_total
+    # Natural hub delivery uses the exact physical stack removal.
+    road.mojave=False
+    event("new-game");tick()
+    install_fixture()
+    settings_values["native_pathing"]=True
+    invoke("on-config-changed","native_pathing")
+    dx,dy=4/math.hypot(4,14),-14/math.hypot(4,14)
+    road.player=record(x=-71680.+8200*dx,y=2048.+8200*dy,z=8370.)
+    road.mojave=True;road.terrain=8364.;road.buffered=102;road.range=None;road.actual_poses=True
+    tick(5)
+    actor=road.trader
+    assert actor in road.actors and road.merchant_stocks[actor][0x8ED03]==30,cmd(7)
+    for i in range(14):
+        goal=next(p for a,p in reversed(road.moves) if a==actor)
+        road.poses[actor]=goal
+        road.player=record(x=goal.x-200*dx,y=goal.y-200*dy,z=goal.z)
+        tick(2)
+        if "loitering at Primm" in cmd(7):break
+    assert "loitering at Primm" in cmd(7),cmd(7)
+    assert road.merchant_stocks[actor][0x8ED03]==24
+    assert world()["ledger"]["depots"][1]["ammo9mm"]==6
+    assert world()["ledger"]["flow"]["ammo9mm"]["delivered"]==6
+    assert "ammo9mm" not in world()["ledger"]["shipments"][0]
+    assert not agents and serial==0 and not rpc_calls
+    print(f"Zero WorldSim quota and offline helpers, bounded projection, physical freight, depletion, rematerialization and hub delivery passed. Peak fuel = {max(fuel):,}")
+    sys.exit(0)
 
 # Synthetic local bake with explicit Camp Golf and station geometry.
 if "--rangers" in sys.argv:
@@ -671,7 +767,8 @@ if "--quiet" in sys.argv:
     assert "size 3 | capacity 0" in cmd(8,6)
     if split:
         assert "Patrols 3 virtual" in cmd(19)
-        assert len(json.loads(workers[PATROLS]("on-interop-call", CORE, "traffic_v1", b'"List"'))["views"]) == 3
+        assert len(json.loads(workers[PATROLS]("on-interop-call", CORE, "traffic_v1", b'"List"'))["views"]) == 0
+        assert "0 nearby projections" in cmd(19) and "WorldSim gameplay 0" in cmd(19)
 
     # Actual virtual party 0 is at Goodsprings. Approach from outside
     # legacy 6144 radius, using the real strategic heading and buffered cell.

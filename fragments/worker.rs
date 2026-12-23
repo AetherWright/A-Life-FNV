@@ -25,7 +25,11 @@ impl CodeModV03 for Worker {
     }
     fn on_event(event: Event) {
         if matches!(event, Event::GameLoaded | Event::NewGame) {
-            fleet::clear();
+            if cfg!(feature = "debug-proxies") {
+                fleet::clear();
+            } else {
+                fleet::sync_window(Vec::new(), 0);
+            }
         }
     }
     fn on_interop_call(caller: &str, name: &str, bytes: &[u8]) -> Result<Vec<u8>, Error> {
