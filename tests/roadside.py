@@ -138,12 +138,12 @@ class Road:
 
     def layer(self, spec, actor, value):
         assert spec.mode == "override" and spec.weight == 1.0
-        assert spec.name.startswith("roadside-confidence") and value == 4
+        assert (spec.name.startswith("roadside-confidence") or spec.name=="alife-regional") and value == 4
         self.layers.setdefault(spec.name,set()).add(self.resolve_alias(actor))
         self.confidence[self.resolve_alias(actor)] = value
 
     def clear_layer(self, name):
-        assert name.startswith("roadside-confidence")
+        assert name.startswith("roadside-confidence") or name=="alife-regional"
         for actor in self.layers.pop(name,set()): self.confidence.pop(actor,None)
         return True
 
@@ -244,11 +244,11 @@ class Road:
         bag[item] = self.count(holder,item) + n
 
     def remove(self, holder, item, n, silent):
-        assert holder in self.merchant_stocks or holder == 20
+        assert holder in self.merchant_stocks or holder in self.actors or holder == 20
         self.market_writes += 1
         if self.market_write_fail == self.market_writes:
             return record(code="failed",message="market mutation refused")
-        bag = self.bag if holder==20 else self.merchant_stocks[holder]
+        bag = self.bag if holder==20 else self.merchant_stocks.get(holder,self.kits.setdefault(holder,{}))
         assert bag[item]>=n
         if self.fail=="debit" and holder==self.trader:
             return record(code="failed",message="debit failed")

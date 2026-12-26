@@ -109,6 +109,48 @@ pub const REGION_SITE_LIMIT: usize = 96;
 pub const REGION_LINK_LIMIT: usize = 384;
 pub const REGION_PATH_LIMIT: usize = 64;
 
+#[derive(Clone, Debug)]
+pub struct ActorCandidate {
+    pub faction: u32,
+    pub id: u32,
+    pub sightings: u16,
+    pub female: bool,
+    pub level: u8,
+    pub name: String,
+}
+/// Raw verified edge geometry is parsed lazily. A large bake can hold
+/// hundreds of paths, while a typical frame needs only the current edges
+/// of a few projected duties. Invalid geometry never becomes a live order.
+#[derive(Debug)]
+pub struct EdgeGeometry {
+    bytes: Vec<u8>,
+    pub length: u32,
+    trail: std::sync::OnceLock<Option<crate::routes::Trail>>,
+}
+impl EdgeGeometry {
+    fn point(bytes: &[u8]) -> Option<[f32; 3]> {
+        let mut r = Reader(bytes);
+        let p = [r.f32()?, r.f32()?, r.f32()?];
+        p.iter()
+            .all(|x| x.is_finite() && x.abs() <= 500000.)
+            .then_some(p)
+    }
+    pub fn trail(&self) -> Option<&crate::routes::Trail> {
+        self.trail
+            .get_or_init(|| {
+                let points = self
+                    .bytes
+                    .as_chunks::<12>()
+                    .0
+                    .iter()
+                    .map(|p| Self::point(p))
+                    .collect::<Option<Vec<_>>>()?;
+                let trail = crate::routes::Trail::new(points)?;
+                (trail.length() <= self.length as f32 + 32.).then_some(trail)
+            })
+            .as_ref()
+    }
+}
 #[derive(Default, Debug)]
 pub struct Atlas {
     pub plugins: Vec<String>,
@@ -118,6 +160,8 @@ pub struct Atlas {
     pub profiles: [Option<Profile>; LEGACY_ROADS],
     pub logistics: Vec<Logistics>,
     pub region: Option<RegionalAtlas>,
+    pub actors: Vec<ActorCandidate>,
+    pub paths: std::collections::BTreeMap<(u16, u16), EdgeGeometry>,
 }
 struct Reader<'a>(&'a [u8]);
 impl Reader<'_> {
@@ -149,8 +193,8 @@ impl Reader<'_> {
 }
 impl Atlas {
     pub fn from_bake(bytes: &[u8]) -> Option<Self> {
-        let (names, _) = crate::routes::plugin_table(bytes)?;
-        Self::decode_with_plugins(crate::routes::atlas_data(bytes)?, &names)
+        let (names, body) = crate::routes::plugin_table(bytes)?;
+        Self::decode_with_plugins(crate::routes::atlas_data(body)?, &names)
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         Self::decode_with_plugins(bytes, &["FalloutNV.esm"])
@@ -159,7 +203,7 @@ impl Atlas {
         let valid_id = |id| crate::routes::valid_baked_id(id, plugins.len());
         let mut r = Reader(bytes);
         let version = r.u8()?;
-        if !matches!(version, 1..=3) {
+        if !matches!(version, 1..=4) {
             return None;
         }
         let (n, e, i, p) = (
@@ -317,8 +361,74 @@ impl Atlas {
                 }
             }
         }
-        if version == 3 {
+        if version >= 3 {
             out.region = Some(RegionalAtlas::read(&mut r, &out)?);
+        }
+        if version >= 4 {
+            let count = r.u16()? as usize;
+            if count > 768 {
+                return None;
+            }
+            let region = out.region.as_ref()?;
+            let factions: std::collections::BTreeSet<_> =
+                region.factions.iter().map(|f| f.id).collect();
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..count {
+                let (faction, id, sightings, female, level, n) =
+                    (r.u32()?, r.u32()?, r.u16()?, r.u8()?, r.u8()?, r.u8()?);
+                if !factions.contains(&faction)
+                    || !valid_id(id)
+                    || sightings < 2
+                    || female > 1
+                    || !(1..=40).contains(&level)
+                    || !seen.insert((faction, id))
+                {
+                    return None;
+                }
+                let name = r.text(n as usize)?;
+                out.actors.push(ActorCandidate {
+                    faction,
+                    id,
+                    sightings,
+                    female: female == 1,
+                    level,
+                    name,
+                });
+            }
+            let count = r.u16()? as usize;
+            if count > 768 {
+                return None;
+            }
+            let edges: std::collections::BTreeMap<_, _> =
+                out.edges.iter().map(|e| ((e.a, e.b), e.length)).collect();
+            for _ in 0..count {
+                let (a, b, n) = (r.u16()?, r.u16()?, r.u8()? as usize);
+                let length = *edges.get(&(a, b))?;
+                if !(2..=40).contains(&n) {
+                    return None;
+                }
+                let (raw, rest) = r.0.split_at_checked(n * 12)?;
+                r.0 = rest;
+                if crate::routes::distance(
+                    EdgeGeometry::point(raw)?,
+                    out.nodes[a as usize].position,
+                ) > 16.
+                    || crate::routes::distance(
+                        EdgeGeometry::point(&raw[(n - 1) * 12..])?,
+                        out.nodes[b as usize].position,
+                    ) > 16.
+                {
+                    return None;
+                }
+                let geometry = EdgeGeometry {
+                    bytes: raw.to_vec(),
+                    length,
+                    trail: std::sync::OnceLock::new(),
+                };
+                if out.paths.insert((a, b), geometry).is_some() {
+                    return None;
+                }
+            }
         }
         r.0.is_empty().then_some(out)
     }
@@ -390,6 +500,29 @@ impl Atlas {
                 + &region.worlds.iter().enumerate().filter(|(_,w)|w.policy!=WorldPolicy::Unmanaged).take(24)
                     .map(|(i,w)|format!(" | {i}: {} ({})",w.editor,w.policy.label())).collect::<String>()
         }
+    }
+    pub fn actors_report(&self, index: Option<usize>) -> String {
+        if let Some(i) = index {
+            let Some(c) = self.actors.get(i) else {
+                return "No such screened actor candidate".into();
+            };
+            return format!(
+                "Candidate {i} {} | {} | faction {} | {} exterior sightings | level {} | {}",
+                c.name,
+                self.label(c.id),
+                self.label(c.faction),
+                c.sightings,
+                c.level,
+                if c.female { "female" } else { "male" }
+            );
+        }
+        let factions = self
+            .actors
+            .iter()
+            .map(|c| c.faction)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mods = self.actors.iter().filter(|c| c.id >> 24 != 0).count();
+        format!("{} screened actor candidates | {} mod/DLC origin | {} factions | {} regional walkable edges | use ALife_Actors <index>",self.actors.len(),mods,factions.len(),self.paths.len())
     }
     pub fn report(&self, node: Option<usize>) -> String {
         if let Some(index) = node {

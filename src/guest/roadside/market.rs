@@ -86,7 +86,7 @@ fn quote(item: u32, side: Side, equipped: &BTreeSet<u32>, known: [u32; 2]) -> Op
     if item == 0
         || item == CAPS
         || equipped.contains(&item)
-        || (!cfg!(feature = "debug-proxies") && warehouse::local(item).is_none())
+        || (!cfg!(feature = "debug-proxies") && warehouse::identity(item).is_none())
     {
         return None;
     }

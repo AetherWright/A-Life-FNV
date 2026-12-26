@@ -19,7 +19,7 @@ pub(in crate::guest) fn catalog() -> Catalog {
     SUPPLEMENTAL
         .into_iter()
         .filter_map(|g| {
-            let local = crate::routes::baked_form(survey::bake(), g.slot())?;
+            let local = crate::routes::baked_form(survey::base_bake(), g.slot())?;
             resolve_good(g, local)?;
             Some((g, local))
         })

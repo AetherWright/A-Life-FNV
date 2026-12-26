@@ -12,6 +12,8 @@ pub(super) struct Settings {
     pub replacement_steps: u64,
     pub notice: bool,
     pub regional: bool,
+    pub variants: bool,
+    pub regional_live: bool,
 }
 
 impl Settings {
@@ -28,6 +30,8 @@ impl Settings {
         replacement_steps: 144,
         notice: true,
         regional: !cfg!(feature = "debug-proxies"),
+        variants: true,
+        regional_live: true,
     };
 
     fn read() -> Self {
@@ -49,6 +53,8 @@ impl Settings {
                 * 6,
             notice: config::get_bool("missing_map_notice").unwrap_or(d.notice),
             regional: config::get_bool("regional_simulation").unwrap_or(d.regional),
+            variants: config::get_bool("faction_variants").unwrap_or(d.variants),
+            regional_live: config::get_bool("regional_live").unwrap_or(d.regional_live),
         }
     }
 }

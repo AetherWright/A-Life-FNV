@@ -62,6 +62,7 @@ def update(handle, pos, route, speed, payload, owner=CORE):
 
 
 def script(name, params, result):
+    if name=="ALife_Actors": return 27
     if name=="ALife_Regional": return 24
     if name=="ALife_RegionalTraffic": return 25
     if name=="ALife_Worlds": return 26
@@ -169,6 +170,21 @@ if "--regional" in sys.argv:
         return road.call(name,ref,args)
     calls["call"]=regional_call
 
+if "--regional-live" in sys.argv or "--foreign-market" in sys.argv or "--regional" in sys.argv:
+    # Bake slot 4 is deliberately engine slot 7. Foreign inventory later
+    # remaps to slot 9 on a simulated save reload.
+    current_slot=7
+    def resolve_fixture(plugin,local):
+        if local==0: return record(code="not-found",message="unknown form")
+        if plugin.casefold()=="marines.esp":
+            if current_slot and local in (0x801,0x802): return (current_slot<<24)|local
+            return record(code="not-found",message="unknown form")
+        if plugin.casefold()=="falloutnv.esm":
+            return local
+        return record(code="not-found",message="unknown form")
+    calls["resolve"]=resolve_fixture
+    original_type=calls["form-type"]
+    calls["form-type"]=lambda f: "NPC_" if f in (0x07000801,0x09000801,0x1543E0) else "FACT" if f==0xA46E7 else "MISC" if f in (0x07000802,0x09000802) else original_type(f)
 config = Config()
 config.consume_fuel = True
 engine = Engine(config)
@@ -277,6 +293,91 @@ if "--regional" in sys.argv:
     assert "Regional on" in cmd(24) and old!=state()["regional"]
     assert not agents and not road.actors and not rpc_calls
     print(f"96 sites, 512 graph nodes, protected DLC isolation, zero WorldSim quota, regional delivery/patrol/reload/pause: {cmd(24)}. Peak fuel = {max(fuel):,}")
+    sys.exit(0)
+
+if "--regional-live" in sys.argv:
+    from pathlib import Path
+    ctx=record(calling_ref=None,self_ref=None,unit="console")
+    def cmd(n,arg=None):
+        return invoke("call-function",n,[] if arg is None else [Variant("int",arg)],ctx).payload
+    def tick(n=1):
+        for _ in range(n):event("tick",0.5)
+    def state():return json.loads(saved["mojave"])
+    road.mojave=False
+    limit=0
+    settings_values["live_party_limit"]=1
+    invoke("on-config-changed","live_party_limit")
+    event("new-game");tick(2)
+    assert "1 screened actor" in cmd(27) and "Marines.esp:000801" in cmd(27,0),cmd(27)
+    row=json.loads(Path("regional-live-input.json").read_text())
+    w=state();r=w["regional"];a,b=row["from_key"],row["to_key"]
+    d=row["duration"]
+    r["patrols"]=[dict(from_=a,to=b,faction="falloutnv.esm:0a46e7",remaining=2*d,duration=2*d)]
+    r["patrols"][0]["from"]=r["patrols"][0].pop("from_")
+    saved["mojave"]=json.dumps(w).encode()
+    event("game-loaded");tick(2)
+    x,y,z=row["pos"]
+    road.player=record(x=x,y=y+2700,z=z)
+    road.terrain=z-6
+    road.actual_poses=True
+    road.probe=True
+    road.mojave=True
+    tick(14)
+    assert road.actors and "Regional patrol" in cmd(7),cmd(7)
+    assert all(getattr(road.bases[base],"clone-from")==0x07000801 and road.bases[base].female for base in road.actors.values())
+    assert len(road.actors) in (2,3,4)
+    for actor in list(road.actors):event("load-3d",actor)
+    assert "queued" not in cmd(21,6)
+    leader=next(iter(road.actors))
+    event("death",record(actor=leader,killer=20));tick()
+    assert state()["regional"]["stats"]["patrol_losses"]==1,state()["regional"]
+    assert not state()["regional"]["patrols"]
+    assert road.actors and road.attacks
+    road.mojave=False;tick(2)
+    assert not road.actors
+    # Inject a known consignment backed by a debit to source stock.
+    w=state();r=w["regional"]
+    r["stocks"][a]["water"]-=5
+    r["freight"]=[dict(to=b,remaining=d,duration=d,goods={"water":5},**{"from":a})]
+    before=r["stocks"][b].get("water",0)
+    saved["mojave"]=json.dumps(w).encode()
+    event("game-loaded");tick(2)
+    road.mojave=True;tick(14)
+    assert road.actors and "Regional freight" in cmd(7),cmd(7)
+    leader=next(iter(road.actors))
+    for actor in list(road.actors):event("load-3d",actor)
+    tick(2)
+    assert road.kits[leader][0x151A3]==5
+    road.kits[leader][0x151A3]=3
+    event("before-save")
+    assert state()["regional"]["freight"][0]["goods"]["water"]==3
+    assert state()["regional"]["stats"]["lost"]==2
+    # Follow the native target to the real destination. Offload the
+    # remaining 3 units immediately while still in the loaded party.
+    for _ in range(6):
+        road.poses[leader]=next(p for actor,p in reversed(road.moves) if actor==leader)
+        tick(2)
+        if state()["regional"]["stats"]["delivered"]>=3:break
+    assert state()["regional"]["stats"]["delivered"]==3,state()["regional"]["stats"]
+    assert state()["regional"]["stocks"][b].get("water",0)==before+3
+    assert road.kits[leader][0x151A3]==0 and road.actors
+    road.mojave=False;tick(2)
+    assert not road.actors
+    days=(d+1)/144.;tick(8)
+    assert state()["regional"]["stats"]["delivered"]==3
+    assert not agents and not rpc_calls
+    # Ordinary roster uses the same screened candidate table, mixing
+    # variants with the established soldier template rather than replacing
+    # every member or assigning an unrelated faction.
+    road.player=record(x=-71680.,y=2048.,z=8370.)
+    road.terrain=8364.
+    road.mojave=True
+    if "queued" not in cmd(13,6):
+        raise AssertionError(cmd(8,6))
+    tick(12)
+    clones=[getattr(road.bases[base],"clone-from") for base in road.actors.values()]
+    assert 0x07000801 in clones and 0x1543E0 in clones,(clones,cmd(7))
+    print(f"Regional faction candidate (runtime slot 7), shared cap, physical freight and loss, native cleanup and delivery passed. Peak fuel = {max(fuel):,}")
     sys.exit(0)
 
 if "--multi" in sys.argv or "--missing-plugin" in sys.argv:
@@ -513,6 +614,51 @@ if "--market" in sys.argv:
     road.terrain=8364.
     tick(4)
     merchant=road.trader
+    if "--foreign-market" in sys.argv:
+        foreign=0x07000802
+        road.item_values[foreign]=12
+        road.item_names[foreign]="Fixture mod supplies"
+        road.bag[foreign]=6
+        activate(merchant)
+        assert foreign in rows("pack")
+        select("pack",foreign);ui("sell-5");ui("exchange")
+        assert road.merchant_stocks[merchant][foreign]==5
+        event("before-save")
+        w=json.loads(saved["mojave"])
+        assert w["merchant_stock"][0]["foreign_goods"]=={"marines.esp:000802":5}
+        assert b'"marines.esp:000802":5' in saved["mojave"]
+        ui("","panel-closed")
+        cmd(10);tick(2)
+        current_slot=9
+        road.item_values[0x09000802]=12
+        road.item_names[0x09000802]="Fixture mod supplies"
+        road.mojave=False
+        event("game-loaded");tick(2)
+        for step in range(15,100,6):
+            days=(step+.01)/144
+            tick(6)
+            if "queued" in cmd(9,0):break
+        else: raise AssertionError(cmd(8,0))
+        road.mojave=True;tick(6)
+        assert road.merchant_stocks[road.trader].get(0x09000802)==5,road.merchant_stocks[road.trader]
+        assert 0x07000802 not in road.merchant_stocks[road.trader]
+        event("before-save")
+        event("game-loaded")
+        current_slot=0
+        road.mojave=False
+        tick(2)
+        for step in range(step+15,step+100,6):
+            days=(step+.01)/144
+            tick(6)
+            if "queued" in cmd(9,0):break
+        else: raise AssertionError(cmd(8,0))
+        road.mojave=True;tick(6)
+        event("before-save")
+        assert json.loads(saved["mojave"])["merchant_stock"][0]["foreign_goods"]=={"marines.esp:000802":5}
+        activate(road.trader)
+        assert not road.panels
+        print(f"Foreign market sale + persisted origin identity, changed runtime slot and unavailable item retention passed. Peak fuel = {max(fuel):,}")
+        sys.exit(0)
     road.bag.update({305:10,701:8,702:1,703:1,704:1})
     road.equipped_items={704}
     activate(merchant)

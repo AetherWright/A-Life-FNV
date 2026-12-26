@@ -1,5 +1,5 @@
-//! Procedural, offline-only regional freight and security. All travel edges
-//! are validated by the baker/atlas; the classic live roster remains separate.
+//! Procedural regional freight and security, independent of WorldSim.
+//! Validated baked edges and transient live holds reconcile the same duties.
 use crate::{
     atlas::{Atlas, SiteKind, WorldPolicy},
     logistics::{count, set, Commodity, Goods, Ledger},
@@ -82,6 +82,7 @@ struct Route {
     quarry: bool,
     outpost: bool,
     risk: u8,
+    path: Vec<u16>,
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Plan {
@@ -183,6 +184,11 @@ impl Plan {
                     .path
                     .iter()
                     .any(|&i| region.nodes[i as usize].kind == SiteKind::Hub(2)),
+                path: if a < b {
+                    link.path.clone()
+                } else {
+                    link.path.iter().rev().copied().collect()
+                },
                 risk: (cuts.min(3) as u8
                     + u8::from(out.sites[a].contested || out.sites[b].contested) * 2)
                     .min(5),
@@ -212,11 +218,75 @@ impl Plan {
     }
 }
 
+/// Identity stable for the lifetime of a duty; no vector index or engine
+/// handle is persisted. A live duty is temporarily held by the guest.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DutyKey {
+    pub from: String,
+    pub to: String,
+    pub freight: bool,
+}
+#[derive(Clone, Debug)]
+pub struct Duty {
+    pub key: DutyKey,
+    pub faction: Option<String>,
+    pub title: String,
+    pub path: Vec<u16>,
+    pub phase: f32,
+    pub size: usize,
+}
+impl Duty {
+    pub fn line(&self, atlas: &Atlas) -> Option<crate::routes::Trail> {
+        let mut points = Vec::new();
+        for pair in self.path.windows(2) {
+            let trail = atlas
+                .paths
+                .get(&(pair[0].min(pair[1]), pair[0].max(pair[1])))?
+                .trail()?;
+            let (a, b) = if pair[0] < pair[1] {
+                (0., trail.length())
+            } else {
+                (trail.length(), 0.)
+            };
+            let segment = trail.section(a, b);
+            let skip = usize::from(!points.is_empty());
+            points.extend(segment.into_iter().skip(skip));
+        }
+        crate::routes::Trail::new(points)
+    }
+    /// Cheap projection without allocating a concatenated polyline for
+    /// every offscreen duty. Only candidates near the player get a line.
+    pub fn position(&self, atlas: &Atlas) -> Option<[f32; 3]> {
+        let mut edges = Vec::new();
+        for p in self.path.windows(2) {
+            let geometry = atlas.paths.get(&(p[0].min(p[1]), p[0].max(p[1])))?;
+            edges.push((geometry, p[0] > p[1]));
+        }
+        let phase = if self.key.freight {
+            self.phase
+        } else {
+            1. - (1. - 2. * self.phase).abs()
+        };
+        let mut remain = edges.iter().map(|(g, _)| g.length as f32).sum::<f32>() * phase;
+        for (i, (g, reverse)) in edges.iter().enumerate() {
+            if remain <= g.length as f32 || i + 1 == edges.len() {
+                let t = g.trail()?;
+                let d = (remain / g.length as f32).clamp(0., 1.) * t.length();
+                return Some(t.at(if *reverse { t.length() - d } else { d }));
+            }
+            remain -= g.length as f32;
+        }
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Shipment {
     from: String,
     to: String,
     remaining: u8,
+    #[serde(default)]
+    duration: u8,
     goods: Goods,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +295,8 @@ struct Patrol {
     to: String,
     faction: String,
     remaining: u8,
+    #[serde(default)]
+    duration: u8,
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Statistics {
@@ -233,6 +305,10 @@ pub struct Statistics {
     pub loaded: u64,
     pub delivered: u64,
     pub patrols: u64,
+    #[serde(default)]
+    pub lost: u64,
+    #[serde(default)]
+    pub patrol_losses: u64,
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -241,6 +317,8 @@ pub struct State {
     freight: Vec<Shipment>,
     patrols: Vec<Patrol>,
     scan: u16,
+    #[serde(skip)]
+    held: Option<DutyKey>,
     pub stats: Statistics,
 }
 impl State {
@@ -266,6 +344,8 @@ impl State {
                     && key(&f.to)
                     && f.from != f.to
                     && f.remaining <= 64
+                    && f.duration <= 64
+                    && (f.duration == 0 || f.remaining <= f.duration)
                     && !f.goods.is_empty()
                     && goods(&f.goods)
                     && f.goods.values().map(|&n| u32::from(n)).sum::<u32>() <= u32::from(LOAD)
@@ -276,6 +356,8 @@ impl State {
                     && key(&p.faction)
                     && p.from != p.to
                     && (1..=128).contains(&p.remaining)
+                    && p.duration <= 128
+                    && (p.duration == 0 || p.remaining <= p.duration)
             })
     }
     pub fn configure(&mut self, plan: &Plan, ledger: &Ledger) {
@@ -385,6 +467,13 @@ impl State {
         // holds the physical manifest until a verified route is available.
         for i in (0..self.freight.len()).rev() {
             let f = &self.freight[i];
+            if self
+                .held
+                .as_ref()
+                .is_some_and(|k| k.freight && k.from == f.from && k.to == f.to)
+            {
+                continue;
+            }
             if !plan
                 .route(&f.from, &f.to)
                 .is_some_and(|r| plan.open(r, quarry, outpost) && self.can_trade(plan, r))
@@ -417,6 +506,13 @@ impl State {
         }
         for i in (0..self.patrols.len()).rev() {
             let p = &self.patrols[i];
+            if self
+                .held
+                .as_ref()
+                .is_some_and(|k| !k.freight && k.from == p.from && k.to == p.to)
+            {
+                continue;
+            }
             if self.active_link(plan, &p.from, &p.to, quarry, outpost)
                 && plan
                     .site(&p.from)
@@ -524,6 +620,7 @@ impl State {
                 from: a.key.clone(),
                 to: b.key.clone(),
                 remaining: duration,
+                duration,
                 goods: lot,
             });
         }
@@ -562,11 +659,261 @@ impl State {
                     to: b.key.clone(),
                     faction: faction.clone(),
                     remaining: r.duration * 2,
+                    duration: r.duration * 2,
                 });
                 return;
             }
         }
     }
+    pub fn duties(&self, plan: &Plan, quarry: bool, outpost: bool) -> Vec<Duty> {
+        let mut out = Vec::new();
+        let mut make = |key: DutyKey, faction: Option<String>, remaining: u8, duration: u8| {
+            let Some(r) = plan.route(&key.from, &key.to) else {
+                return;
+            };
+            if !plan.open(r, quarry, outpost) || (key.freight && !self.can_trade(plan, r)) {
+                return;
+            }
+            let (Some(a), Some(b)) = (plan.site(&key.from), plan.site(&key.to)) else {
+                return;
+            };
+            if !key.freight
+                && (a.contested
+                    || b.contested
+                    || a.faction != faction
+                    || b.faction
+                        .as_ref()
+                        .is_some_and(|f| Some(f) != faction.as_ref()))
+            {
+                return;
+            }
+            let duration = if duration == 0 {
+                if key.freight {
+                    r.duration + r.risk
+                } else {
+                    2 * r.duration
+                }
+            } else {
+                duration
+            };
+            let phase = 1. - f32::from(remaining.min(duration)) / f32::from(duration.max(1));
+            let path = if plan.indexes[&key.from] == r.a {
+                r.path.clone()
+            } else {
+                r.path.iter().rev().copied().collect()
+            };
+            if path.len() < 2 {
+                return;
+            }
+            let title = format!(
+                "{} {} -> {}",
+                if key.freight {
+                    "Regional freight"
+                } else {
+                    "Regional patrol"
+                },
+                a.name,
+                b.name
+            );
+            let size = if key.freight {
+                (2 + a.size as usize).min(5)
+            } else {
+                (1 + a.size as usize).clamp(2, 4)
+            };
+            out.push(Duty {
+                key,
+                faction,
+                title,
+                path,
+                phase,
+                size,
+            });
+        };
+        for f in &self.freight {
+            if f.remaining == 0 {
+                continue;
+            }
+            let faction = plan.site(&f.from).and_then(|s| s.faction.clone());
+            make(
+                DutyKey {
+                    from: f.from.clone(),
+                    to: f.to.clone(),
+                    freight: true,
+                },
+                faction,
+                f.remaining,
+                f.duration,
+            );
+        }
+        for p in &self.patrols {
+            make(
+                DutyKey {
+                    from: p.from.clone(),
+                    to: p.to.clone(),
+                    freight: false,
+                },
+                Some(p.faction.clone()),
+                p.remaining,
+                p.duration,
+            );
+        }
+        out
+    }
+    pub fn hold(&mut self, key: DutyKey) {
+        self.held = Some(key);
+    }
+    pub fn cargo(&self, key: &DutyKey) -> Option<&Goods> {
+        self.freight
+            .iter()
+            .find(|f| key.freight && key.from == f.from && key.to == f.to)
+            .map(|f| &f.goods)
+    }
+    pub fn reduce(&mut self, key: &DutyKey, g: Commodity, removed: u16) {
+        if let Some(f) = self
+            .freight
+            .iter_mut()
+            .find(|f| key.freight && key.from == f.from && key.to == f.to)
+        {
+            let before = count(&f.goods, g);
+            let lost = before.min(removed);
+            set(&mut f.goods, g, before - lost);
+            self.stats.lost = self.stats.lost.saturating_add(lost.into());
+        }
+    }
+    /// Update progress conservatively from observed native movement. Only
+    /// whole strategic ticks are committed; never advance on a failed bind.
+    pub fn checkpoint(
+        &mut self,
+        plan: &Plan,
+        key: &DutyKey,
+        phase: f32,
+        dead: bool,
+        finished: bool,
+    ) {
+        let Some(r) = plan.route(&key.from, &key.to) else {
+            self.held = None;
+            return;
+        };
+        if key.freight {
+            if let Some(i) = self
+                .freight
+                .iter()
+                .position(|f| key.from == f.from && key.to == f.to)
+            {
+                let f = &mut self.freight[i];
+                if dead || f.goods.is_empty() {
+                    self.stats.lost = self
+                        .stats
+                        .lost
+                        .saturating_add(f.goods.values().map(|&n| u64::from(n)).sum::<u64>());
+                    self.freight.remove(i);
+                } else {
+                    if f.duration == 0 {
+                        f.duration = (r.duration + r.risk).max(f.remaining);
+                    }
+                    let remaining =
+                        (f32::from(f.duration) * (1. - phase.clamp(0., 1.))).ceil() as u8;
+                    f.remaining = f.remaining.min(remaining);
+                }
+            }
+        } else if let Some(i) = self
+            .patrols
+            .iter()
+            .position(|p| key.from == p.from && key.to == p.to)
+        {
+            let p = &mut self.patrols[i];
+            if dead {
+                self.patrols.remove(i);
+                self.stats.patrol_losses = self.stats.patrol_losses.saturating_add(1);
+            } else {
+                if p.duration == 0 {
+                    p.duration = (r.duration * 2).max(p.remaining);
+                }
+                let remaining = (f32::from(p.duration) * (1. - phase.clamp(0., 1.))).ceil() as u8;
+                if remaining == 0 && finished {
+                    self.patrols.remove(i);
+                    self.stats.patrols = self.stats.patrols.saturating_add(1);
+                } else {
+                    p.remaining = p.remaining.min(remaining.max(1));
+                }
+            }
+        }
+    }
+    pub fn delivery_capacity(
+        &self,
+        plan: &Plan,
+        key: &DutyKey,
+        ledger: &Ledger,
+        quarry: bool,
+        outpost: bool,
+    ) -> Goods {
+        if !plan
+            .route(&key.from, &key.to)
+            .is_some_and(|r| plan.open(r, quarry, outpost) && self.can_trade(plan, r))
+        {
+            return Goods::new();
+        }
+        let Some(site) = plan.site(&key.to) else {
+            return Goods::new();
+        };
+        if self.store(site, ledger).is_none() {
+            return Goods::new();
+        }
+        self.cargo(key).map_or_else(Goods::new, |goods| {
+            goods
+                .iter()
+                .filter_map(|(&g, &n)| {
+                    let q = n.min(site.cap(g).saturating_sub(self.quantity(site, ledger, g)));
+                    (q > 0).then_some((g, q))
+                })
+                .collect()
+        })
+    }
+    /// Called only after the guest has physically removed the consignment
+    /// from the carrier. Never credit extra items or more than free capacity.
+    pub fn deliver_live(
+        &mut self,
+        plan: &Plan,
+        key: &DutyKey,
+        ledger: &mut Ledger,
+        water: &mut [u8; TOWNS.len()],
+        removed: &Goods,
+    ) {
+        let Some(i) = self
+            .freight
+            .iter()
+            .position(|f| key.freight && key.from == f.from && key.to == f.to)
+        else {
+            return;
+        };
+        let Some(to) = plan.site(&key.to) else {
+            return;
+        };
+        for (&g, &qty) in removed {
+            let cargo = count(&self.freight[i].goods, g);
+            let moved = self.change(to, ledger, water, g, qty.min(cargo) as i16);
+            set(&mut self.freight[i].goods, g, cargo - moved);
+            self.stats.delivered = self.stats.delivered.saturating_add(moved.into());
+        }
+        if self.freight[i].goods.is_empty() {
+            self.freight.remove(i);
+        }
+    }
+    pub fn has_duty(&self, key: &DutyKey) -> bool {
+        if key.freight {
+            self.freight
+                .iter()
+                .any(|f| f.from == key.from && f.to == key.to)
+        } else {
+            self.patrols
+                .iter()
+                .any(|p| p.from == key.from && p.to == key.to)
+        }
+    }
+    pub fn release(&mut self) {
+        self.held = None;
+    }
+
     pub fn report(
         &self,
         plan: &Plan,
@@ -601,9 +948,9 @@ impl State {
             .keys()
             .filter(|k| !plan.indexes.contains_key(*k))
             .count();
-        format!("Regional {} | {} sites / {} routes | freight {}/{} | patrols {}/{} | delivered {} loaded {} made {} used {} | patrols completed {} | dormant depots {}",
+        format!("Regional {} | {} sites / {} routes | freight {}/{} | patrols {}/{} | delivered {} loaded {} made {} used {} | patrols completed {} | dormant depots {} | freight lost {} patrol losses {}",
             if enabled{"on"}else{"paused"},plan.sites.len(),plan.routes.len(),self.freight.len(),MAX_FREIGHT,self.patrols.len(),MAX_PATROLS,
-            self.stats.delivered,self.stats.loaded,self.stats.produced,self.stats.consumed,self.stats.patrols,dormant)
+            self.stats.delivered,self.stats.loaded,self.stats.produced,self.stats.consumed,self.stats.patrols,dormant,self.stats.lost,self.stats.patrol_losses)
     }
     pub fn traffic_report(&self, plan: &Plan, index: Option<usize>) -> String {
         let name = |key: &str| {
@@ -687,6 +1034,7 @@ mod tests {
                     quarry: false,
                     outpost: false,
                     risk: 2,
+                    path: vec![],
                 },
                 Route {
                     a: 1,
@@ -695,6 +1043,7 @@ mod tests {
                     quarry: true,
                     outpost: true,
                     risk: 1,
+                    path: vec![],
                 },
             ],
             ..Plan::default()
@@ -707,6 +1056,47 @@ mod tests {
             .chain(s.freight.iter().map(|f| &f.goods))
             .flat_map(|g| g.values().map(|&n| u64::from(n)))
             .sum()
+    }
+
+    #[test]
+    fn embodied_duty_holds_without_duplicate_delivery_and_loss_is_accounted() {
+        let mut w = World::new(0);
+        let p = plan();
+        let mut s = State::default();
+        s.configure(&p, &w.ledger);
+        let a = &p.sites[1];
+        let b = &p.sites[2];
+        s.change(a, &mut w.ledger, &mut w.stock, Commodity::Water, -5);
+        s.freight.push(Shipment {
+            from: a.key.clone(),
+            to: b.key.clone(),
+            remaining: 3,
+            duration: 3,
+            goods: [(Commodity::Water, 5)].into(),
+        });
+        let key = DutyKey {
+            from: a.key.clone(),
+            to: b.key.clone(),
+            freight: true,
+        };
+        s.hold(key.clone());
+        let before = total(&s, &w.ledger);
+        s.step(1, &p, &mut w.ledger, &mut w.stock, true, false);
+        assert_eq!(s.freight[0].remaining, 3);
+        s.reduce(&key, Commodity::Water, 2);
+        s.checkpoint(&p, &key, 0.5, false, false);
+        assert_eq!(s.freight[0].remaining, 2);
+        let saved = serde_json::to_vec(&s).unwrap();
+        let restored: State = serde_json::from_slice(&saved).unwrap();
+        assert!(restored.held.is_none() && restored.valid());
+        assert_eq!(restored.freight[0].goods[&Commodity::Water], 3);
+        assert_eq!(total(&s, &w.ledger) + s.stats.lost, before);
+        s.checkpoint(&p, &key, 1., false, true);
+        s.release();
+        s.step(2, &p, &mut w.ledger, &mut w.stock, true, false);
+        assert!(!s.has_duty(&key));
+        assert_eq!(s.stats.delivered, 3);
+        assert_eq!(total(&s, &w.ledger) + s.stats.lost, before);
     }
 
     #[test]
@@ -766,6 +1156,7 @@ mod tests {
             from: a.key.clone(),
             to: b.key.clone(),
             remaining: 2,
+            duration: 2,
             goods: [(Commodity::Water, 3)].into(),
         });
         let before = s.freight.clone();

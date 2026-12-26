@@ -75,6 +75,21 @@ ITEM_TAGS = {b'ALCH': 1, b'AMMO': 2, b'MISC': 3}
 FORM_TAGS = {r[1] for r in FORM_ROLES} | set(ITEM_TAGS) | {b"DOOR"}
 
 
+def generic_actor(editor, label):
+    """Conservative role-name allowlist plus independent repeated sightings."""
+    import re
+    words=set(re.findall(r"[a-z]+",label.casefold()))
+    roles={"trooper","soldier","guard","scout","ranger","marine","paratrooper",
+           "commando","legionary","recruit","mercenary","raider","patroller",
+           "patrol","warrior","tribesman","hunter","bandit","infantry","militia",
+           "sagittarius","vexillarius","venator","beneficiarius","houndmaster"}
+    denied={"president","general","colonel","major","captain","lieutenant","commander",
+            "chief","leader","boss","doctor","king","queen","elder","unique","test",
+            "companion","named","quest","dead","corpse","prisoner"}
+    return bool(label and words & roles and not words & denied and
+        not any(t in editor.casefold() for t in ("unique","quest","companion","dead","corpse","test")))
+
+
 def catalog_forms(found):
     result = {}
     for slot, (role, tag, names, fixed) in enumerate(FORM_ROLES):
@@ -296,10 +311,24 @@ def load(path, found=None, evidence=None, manifest=None):
                                 labels[fid]=label
                     if evidence is not None and tag == b"NPC_":
                         evidence["npc_factions"].pop(fid, None)
+                        evidence.setdefault("npc_templates",{}).pop(fid,None)
                         if not deleted:
                             # Only explicit membership, not runtime allegiance.
                             evidence["npc_factions"][fid] = {ref(d) for t,d in subs
                                 if t == b"SNAM" and len(d) >= 5 and d[4] < 128}
+                            # Explicit, self-contained bases only. Host clones
+                            # preserve original inventory/AI data; no scripts,
+                            # inherited packages or essential/quest actors.
+                            acbs=s.get(b"ACBS",b"")
+                            label=string(s.get(b"FULL",b"")).strip()
+                            if len(acbs)>=24 and not flags & 0xC00 and b"TPLT" not in s and not any(s.get(b"SCRI",b"")):
+                                actor_flags=unpack_from("<I",acbs)[0]
+                                level=unpack_from("<H",acbs,8)[0]
+                                template_flags=unpack_from("<H",acbs,22)[0]
+                                if actor_flags & 128:
+                                    level=unpack_from("<H",acbs,10)[0] or 10
+                                if not actor_flags & (2|4|256) and not template_flags and 1<=level<=40 and generic_actor(name,label):
+                                    evidence["npc_templates"][fid]=dict(name=label,female=bool(actor_flags&1),level=level)
                 elif tag == b"TXST":
                     sets.pop(fid, None)
                     if not deleted:
@@ -402,6 +431,7 @@ def load(path, found=None, evidence=None, manifest=None):
         for world,cell,base in candidate_actors.values():
             if world in worlds and cell_world.get(cell)==world:
                 register_base(world,base)
+        evidence["mojave_bases"]=world_bases.get(target,{})
         if manifest is not None:
             def identity(fid):
                 return dict(id=fid,plugin=names[fid>>24],local_id=fid&0xffffff,
@@ -836,11 +866,14 @@ def bake(path, road_first=False):
     )
     baked_atlas = atlas(marks, snaps, edges, hubs, lanes, attempts, forms, evidence, catalog)
     baked_atlas["region"] = regional_atlas(baked_atlas, edges, marks, ranger, manifest["worldspaces"], evidence, catalog)
-    baked_atlas["version"] = 3
+    baked_atlas["version"] = 4
+    baked_atlas["live"] = live_atlas(baked_atlas, edges, evidence)
     rows=baked_atlas["logistics"]["nodes"]
     stats.update(regional_sites=sum(row["kind"]>0 for row in baked_atlas["region"]["nodes"]),
                  regional_links=len(baked_atlas["region"]["links"]),
                  regional_factions=len(baked_atlas["region"]["factions"]),
+                 actor_candidates=len(baked_atlas["live"]["actors"]),
+                 live_edges=len(baked_atlas["live"]["paths"]),
                  components=len({r["component"] for r in rows}),
                  cut_nodes=sum(r["cut"] for r in rows),
                  cut_edges=len(baked_atlas["logistics"]["bridges"]),
@@ -1203,6 +1236,72 @@ def regional_atlas(a, physical_edges, marks, ranger, worlds, evidence, catalog):
                 links=[links[k] for k in sorted(links)])
 
 
+def live_atlas(a, edges, evidence):
+    # Only factions observed in the regional atlas, only repeated exterior
+    # bases. Per-faction limits retain plugin diversity before additional types.
+    candidates=[]
+    for faction,_ in a["region"]["factions"]:
+        bases=evidence.get("mojave_bases",{}).get(faction,{})
+        pool=[(fid,n,evidence["npc_templates"][fid]) for fid,n in bases.items()
+              if n>=2 and fid in evidence.get("npc_templates",{})]
+        pool.sort(key=lambda r:(r[0]>>24==0,-r[1],r[0]))
+        chosen=[]; seen=set()
+        for row in pool:
+            plugin=row[0]>>24
+            if plugin not in seen:
+                seen.add(plugin);chosen.append(row)
+        chosen.extend(row for row in pool if row not in chosen)
+        candidates.extend(dict(faction=faction,id=fid,count=min(n,65535),**meta)
+                          for fid,n,meta in chosen[:24])
+    # Preserve genuine NAVM geometry per sparse edge. Bounded sampling;
+    # paths with extreme simplification error are not eligible for live handoff.
+    lookup={(e["a"],e["b"]):e["path"] for e in edges}
+    used={tuple(sorted((u,v))) for link in a["region"]["links"]
+          for u,v in zip(link["path"],link["path"][1:])}
+    paths=[]
+    for u,v in sorted(used):
+        path=lookup.get((a["nodes"][u]["id"],a["nodes"][v]["id"]))
+        if not path or len(path)<2: continue
+        points=[tuple(p) for p in path]
+        # Keep bends via recursive largest-error simplification. This
+        # is a projection aid, never a replacement for host navmesh.
+        keep={0,len(points)-1}
+        def worst(l,r):
+            p,q=points[l],points[r]
+            delta=[q[k]-p[k] for k in range(3)]
+            norm=sum(d*d for d in delta)
+            best=(0,None)
+            for i in range(l+1,r):
+                t=max(0,min(1,sum((points[i][k]-p[k])*delta[k] for k in range(3))/max(norm,1)))
+                error=dist(points[i],tuple(p[k]+t*delta[k] for k in range(3)))
+                if error>best[0]: best=(error,i)
+            return best
+        heap=[]
+        def add(l,r):
+            error,i=worst(l,r)
+            if i is not None:heappush(heap,(-error,l,r,i))
+        add(0,len(points)-1)
+        while heap and -heap[0][0]>96 and len(keep)<40:
+            _,l,r,i=heappop(heap);keep.add(i);add(l,i);add(i,r)
+        if heap and -heap[0][0]>384: continue
+        line=[points[i] for i in sorted(keep)]
+        if any(dist(p,q)<1 for p,q in zip(line,line[1:])): continue
+        paths.append(dict(a=u,b=v,points=line))
+    return dict(actors=candidates[:768],paths=paths[:768])
+
+
+def live_payload(live):
+    body=bytearray(pack("<H",len(live["actors"])))
+    for row in live["actors"]:
+        name=row["name"].encode("utf8")[:64].decode("utf8","ignore").encode("utf8")
+        body.extend(pack("<IIHBBB",row["faction"],row["id"],row["count"],row["female"],row["level"],len(name))+name)
+    body.extend(pack("<H",len(live["paths"])))
+    for row in live["paths"]:
+        body.extend(pack("<HHB",row["a"],row["b"],len(row["points"])))
+        for p in row["points"]:body.extend(pack("<fff",*p))
+    return body
+
+
 def regional_payload(region):
     def label(s):
         data=s.encode("utf8")[:64].decode("utf8","ignore").encode("utf8")
@@ -1245,8 +1344,10 @@ def atlas_payload(a):
             body.extend(pack("<HB4H",row["component"],bits,*counts))
             for hop,cost in row["hub_routes"]:
                 body.extend(pack("<HI",hop,cost))
-    if a["version"]==3:
+    if a["version"]>=3:
         body.extend(regional_payload(a["region"]))
+    if a["version"]>=4:
+        body.extend(live_payload(a["live"]))
     return b"AIDX" + pack("<I",len(body)) + body
 
 
@@ -1337,7 +1438,7 @@ def payload(graph):
     )
 
 
-CAPACITY = 184344 + 8 + 8192 * 8 + 128 + 163840 + 204800 + 65536 + 131072
+CAPACITY = 184344 + 8 + 8192 * 8 + 128 + 163840 + 204800 + 65536 + 131072 + 524288
 SLOT = b"ALIFE-ROADS-V2!!" + bytes([254]) * (4 + CAPACITY)
 
 
@@ -1362,8 +1463,8 @@ def personalize(template, dest, lanes):
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.18.0":
-            raise ValueError("use the original 0.18.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.19.0":
+            raise ValueError("use the original 0.19.0 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -1403,7 +1504,7 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.18.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.19.0 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
@@ -1445,7 +1546,7 @@ def main():
                 parser.error("invalid form catalog entry")
             trailer=trailer[end:]
         if trailer:
-            if len(trailer)<9 or trailer[:4]!=b"AIDX" or u32(trailer[4:8])>len(trailer)-8 or trailer[8] not in (1,2,3):
+            if len(trailer)<9 or trailer[:4]!=b"AIDX" or u32(trailer[4:8])>len(trailer)-8 or trailer[8] not in (1,2,3,4):
                 parser.error("invalid atlas extension")
             extension = trailer[8+u32(trailer[4:8]):]
             if extension and not extension.startswith(b"ARGR\x01"):
@@ -1453,7 +1554,7 @@ def main():
         if cursor > len(data) or not count:
             parser.error("invalid or empty lane data")
         args.out.mkdir(exist_ok=True, parents=True)
-        output = args.out / "ALife-FNV-0.18.0-local.zip"
+        output = args.out / "ALife-FNV-0.19.0-local.zip"
         personalize(args.template, output, original)
         print("Baked plugin order", names, flush=True)
         print(f"Reused {count} baked lanes and {cells} indexed cells from {args.reuse_roads}")
@@ -1504,7 +1605,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.18.0-local.zip"
+            output = args.out / "ALife-FNV-0.19.0-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return

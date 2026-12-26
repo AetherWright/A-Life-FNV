@@ -14,6 +14,7 @@ pub(super) mod freight;
 mod market;
 mod navigation;
 mod quartermaster;
+mod regional;
 mod supplies;
 mod warehouse;
 use supplies::Supplies;
@@ -63,7 +64,7 @@ struct Templates {
 }
 
 fn baked_id(slot: u8, kind: &str) -> Result<u32> {
-    let id = crate::routes::baked_form(survey::bake(), slot).ok_or("No catalog entry")?;
+    let id = crate::routes::baked_form(survey::base_bake(), slot).ok_or("No catalog entry")?;
     resolve(id, kind)
 }
 
@@ -71,6 +72,49 @@ fn named(name: &str, kind: &str) -> Result<u32> {
     forms::by_editor_id(name)
         .filter(|&id| forms::form_type(id).is_ok_and(|s| s == kind))
         .ok_or_else(|| format!("Missing {kind} {name}"))
+}
+
+/// Pick a screened template from its exact faction, using stable bake
+/// identities. Only ordinary line formations are mixed automatically;
+/// special Ranger ranks and the quartermaster retain their roster roles.
+fn faction_candidates(faction: u32) -> Vec<&'static crate::atlas::ActorCandidate> {
+    if !settings::get().variants {
+        return vec![];
+    }
+    let Some(atlas) = survey::atlas() else {
+        return vec![];
+    };
+    let Some(key) = warehouse::identity(faction) else {
+        return vec![];
+    };
+    let Some((plugin, local)) = key.parts() else {
+        return vec![];
+    };
+    atlas
+        .actors
+        .iter()
+        .filter(|candidate| {
+            atlas
+                .identity(candidate.faction)
+                .is_some_and(|(p, l)| p.eq_ignore_ascii_case(plugin) && l == local)
+        })
+        .collect()
+}
+fn candidate_base(c: &crate::atlas::ActorCandidate) -> Option<u32> {
+    let (plugin, local) = survey::atlas()?.identity(c.id)?;
+    resolve_plugin(plugin, local, "NPC_").ok().filter(|&id| {
+        !forms::keywords_or_flags(id)
+            .iter()
+            .any(|f| matches!(f.as_str(), "Essential" | "Quest Item" | "Unique"))
+    })
+}
+fn variant(faction: u32, seed: usize) -> Option<(u32, &'static crate::atlas::ActorCandidate)> {
+    let pool = faction_candidates(faction);
+    // Every other slot retains the verified fallback in classic squads.
+    (0..pool.len()).find_map(|i| {
+        let c = pool[(seed + i) % pool.len()];
+        candidate_base(c).map(|base| (base, c))
+    })
 }
 
 fn define(owned: &mut Resources, formation: Formation, id: usize) -> Result<Templates> {
@@ -172,7 +216,37 @@ fn define(owned: &mut Resources, formation: Formation, id: usize) -> Result<Temp
         }
         Formation::Raider => return Err("Raiders remain virtual".into()),
     };
-    let mut clone = |base, key: &str, name: &str| -> Result<u32> {
+    let mut clone = |base, key: &str, name: &str, slot: usize| -> Result<u32> {
+        let choose = matches!(formation, Formation::NcrPatrol | Formation::LegionPatrol)
+            || (formation == Formation::NcrSupply && slot > 0);
+        let candidate =
+            if choose && (slot + id).is_multiple_of(2) && !cfg!(feature = "debug-proxies") {
+                variant(faction, id * 17 + slot * 7)
+                    .filter(|(_, c)| !c.name.to_ascii_lowercase().contains("ranger"))
+            } else {
+                None
+            };
+        let (base, name, female, level) = candidate.map_or(
+            (
+                base,
+                name,
+                false,
+                if name == "NCR Veteran Ranger" {
+                    20
+                } else if name == "NCR Patrol Ranger" {
+                    15
+                } else {
+                    10
+                },
+            ),
+            |(base, c)| (base, c.name.as_str(), c.female, u16::from(c.level)),
+        );
+        if candidate.is_some() {
+            log::write(
+                log::Level::Info,
+                &format!("A-Life party {id} member {slot} procedural {name} {base:08X}"),
+            );
+        }
         let form = content::define_npc(&NpcDef {
             key: if cfg!(feature = "debug-proxies") {
                 key.into()
@@ -182,14 +256,8 @@ fn define(owned: &mut Resources, formation: Formation, id: usize) -> Result<Temp
             name: name.into(),
             clone_from: Some(base),
             race: None,
-            female: false,
-            level: if name == "NCR Veteran Ranger" {
-                20
-            } else if name == "NCR Patrol Ranger" {
-                15
-            } else {
-                10
-            },
+            female,
+            level,
             health: None,
             inventory: vec![],
             factions: vec![NpcFactionRank { faction, rank: 0 }],
@@ -201,13 +269,13 @@ fn define(owned: &mut Resources, formation: Formation, id: usize) -> Result<Temp
     // Retain 0.2.x content keys for saves containing the old bindings.
     let mut bases = if formation == Formation::Civilian {
         vec![
-            clone(leader, "alife_trader", title)?,
-            clone(escort, "alife_escort", second)?,
+            clone(leader, "alife_trader", title, 0)?,
+            clone(escort, "alife_escort", second, 1)?,
         ]
     } else {
         vec![
-            clone(leader, &format!("alife_{key}_lead"), title)?,
-            clone(escort, &format!("alife_{key}_wing"), second)?,
+            clone(leader, &format!("alife_{key}_lead"), title, 0)?,
+            clone(escort, &format!("alife_{key}_wing"), second, 1)?,
         ]
     };
     if !cfg!(feature = "debug-proxies") {
@@ -216,7 +284,12 @@ fn define(owned: &mut Resources, formation: Formation, id: usize) -> Result<Temp
         } else {
             4
         } {
-            bases.push(clone(escort, &format!("alife_{key}_wing_{slot}"), second)?);
+            bases.push(clone(
+                escort,
+                &format!("alife_{key}_wing_{slot}"),
+                second,
+                slot,
+            )?);
         }
     }
     Ok(Templates {
@@ -1262,6 +1335,7 @@ impl Stop {
 #[derive(Default)]
 struct Lane {
     templates: std::collections::BTreeMap<Formation, Templates>,
+    variant_setting: bool,
     passing: bool,
     distant: bool,
     hidden: [bool; map::PARTY_COUNT],
@@ -1824,6 +1898,11 @@ impl Lane {
             };
         }
         let formation = Formation::of(id);
+        if self.variant_setting != settings::get().variants {
+            self.forms.release();
+            self.templates.clear();
+            self.variant_setting = settings::get().variants;
+        }
         if let std::collections::btree_map::Entry::Vacant(slot) = self.templates.entry(formation) {
             let mut resources = Resources::default();
             let t = define(&mut resources, formation, id).inspect_err(|_| resources.release())?;
@@ -1931,6 +2010,9 @@ impl Lane {
 /// The debug-proxies feature keeps the original one-lane behavior for regression tests.
 pub(super) struct Roadside {
     lanes: [Lane; map::PARTY_COUNT],
+    regional: regional::Regional,
+    regional_turn: bool,
+    regional_end: bool,
     last_attempt: Option<usize>,
     global_cooldown: u8,
     note: String,
@@ -1940,6 +2022,9 @@ impl Default for Roadside {
     fn default() -> Self {
         Self {
             lanes: std::array::from_fn(|_| Lane::default()),
+            regional: regional::Regional::default(),
+            regional_turn: false,
+            regional_end: false,
             last_attempt: None,
             global_cooldown: 0,
             note: String::new(),
@@ -1978,10 +2063,10 @@ impl Roadside {
             .fold(0, |mask, id| mask | (1 << id))
     }
     pub fn live_count(&self) -> usize {
-        self.lanes.iter().filter(|l| l.stop.is_some()).count()
+        self.lanes.iter().filter(|l| l.stop.is_some()).count() + usize::from(self.regional.busy())
     }
     fn busy_count(&self) -> usize {
-        self.lanes.iter().filter(|l| l.busy()).count()
+        self.lanes.iter().filter(|l| l.busy()).count() + usize::from(self.regional.busy())
     }
     pub fn busy(&self) -> bool {
         self.busy_count() != 0
@@ -1998,6 +2083,7 @@ impl Roadside {
                 .iter()
                 .filter(|l| l.busy())
                 .map(Lane::status)
+                .chain(self.regional.busy().then(|| self.regional.status()))
                 .collect::<Vec<_>>()
                 .join(" || ")
         } else if cfg!(feature = "debug-proxies") {
@@ -2027,6 +2113,7 @@ impl Roadside {
     }
     pub fn end(&mut self) {
         self.global_cooldown = 10;
+        self.regional_end = true;
         for lane in &mut self.lanes {
             if lane.busy() || cfg!(feature = "debug-proxies") {
                 lane.end();
@@ -2034,22 +2121,26 @@ impl Roadside {
         }
     }
     pub fn reset(&mut self) {
+        self.regional.reset();
         for lane in &mut self.lanes {
             lane.reset();
         }
         *self = Self::default();
     }
     pub fn reconcile(&mut self, w: &mut World) {
+        self.regional.reconcile(w);
         for lane in &mut self.lanes {
             lane.reconcile(w);
         }
     }
     pub fn loaded(&mut self, id: u32) {
+        self.regional.loaded(id);
         for lane in &mut self.lanes {
             lane.loaded(id);
         }
     }
     pub fn defend(&mut self, target: u32, attacker: Option<u32>, fatal: bool) {
+        self.regional.defend(target, attacker, fatal);
         for lane in &mut self.lanes {
             lane.defend(target, attacker, fatal);
         }
@@ -2162,6 +2253,7 @@ impl Roadside {
     }
 
     pub fn travel(&mut self, w: &mut World) {
+        self.regional.finish(w);
         for lane in &mut self.lanes {
             lane.travel(w);
         }
@@ -2206,7 +2298,36 @@ impl Roadside {
                 lane.cooldown = lane.cooldown.saturating_sub(1);
             }
         }
+        if self.regional_end {
+            self.regional.finish(w);
+            self.regional_end = false;
+        }
         let cap = settings::get().limit;
+        self.regional_turn = !self.regional_turn;
+        let was_regional = self.regional.busy();
+        let occupied = self
+            .lanes
+            .iter()
+            .filter_map(|l| l.stop.as_ref())
+            .map(|s| {
+                s.trader
+                    .live
+                    .and_then(|id| refs::position(id).ok())
+                    .unwrap_or(s.pos)
+            })
+            .collect::<Vec<_>>();
+        self.regional.tick(
+            w,
+            self.regional_turn
+                && !staged
+                && !market_open
+                && self.global_cooldown == 0
+                && self.busy_count() < cap,
+            &occupied,
+        );
+        if !was_regional && self.regional.busy() {
+            return;
+        }
         if self.global_cooldown > 0 {
             self.global_cooldown -= 1;
             return;
@@ -2227,6 +2348,10 @@ impl Roadside {
                     && !self.lanes[a.id].busy()
                     && self.lanes[a.id].cooldown == 0
                     && w.can_stop(a.id)
+                    && self
+                        .regional
+                        .position()
+                        .is_none_or(|p| distance(p, a.pos) > 650.)
                     && !self.lanes.iter().filter_map(|l| l.stop.as_ref()).any(|s| {
                         let at = s
                             .trader

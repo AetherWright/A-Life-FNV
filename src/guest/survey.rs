@@ -70,6 +70,13 @@ pub(super) fn bake() -> &'static [u8] {
     }
 }
 
+/// The legacy lane/role trailers contain only base IDs. Cache the
+/// already-validated ALR2 body, rather than reparsing 85 plugin names for
+/// every road, role, and game tick.
+pub(super) fn base_bake() -> &'static [u8] {
+    static BODY: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
+    BODY.get_or_init(|| crate::routes::plugin_table(bake()).map_or(&[][..], |(_, body)| body))
+}
 pub(super) fn plugin_report() -> String {
     if raw_bake().is_empty() {
         return "No baked plugin data".into();
@@ -98,7 +105,7 @@ pub(super) fn atlas() -> Option<&'static crate::atlas::Atlas> {
 
 impl Survey {
     pub fn load(&mut self) {
-        let lanes = bake();
+        let lanes = base_bake();
         if lanes.is_empty() && !cfg!(feature = "debug-proxies") {
             let note = if raw_bake().is_empty() {
                 "A-Life: no baked map. Run mojave.py from the A-Life FNV GitHub page for better road traffic."
@@ -180,7 +187,7 @@ impl Survey {
             costs[r] = cost.max(1);
         }
         let ranger_forms = [17, 18].map(|slot| {
-            crate::routes::baked_form(bake(), slot)
+            crate::routes::baked_form(base_bake(), slot)
                 .and_then(|id| nvforever_codemod::forms::resolve("FalloutNV.esm", id).ok())
                 .is_some_and(|id| {
                     nvforever_codemod::forms::form_type(id).is_ok_and(|t| t == "NPC_")

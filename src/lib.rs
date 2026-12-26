@@ -338,6 +338,16 @@ impl World {
         }
         self.regional_enabled = enabled;
     }
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn regional_duties(&self) -> Vec<region::Duty> {
+        if !self.regional_enabled {
+            return vec![];
+        }
+        self.regional_plan.as_ref().map_or_else(Vec::new, |p| {
+            self.regional
+                .duties(p, self.network.quarry == Some(true), self.outpost_locked)
+        })
+    }
     pub fn regional_report(&self, site: Option<usize>) -> String {
         self.regional_plan.as_ref().map_or_else(||"Regional atlas unavailable; re-bake with 0.18 or newer. Existing stock is retained.".into(),
             |plan|self.regional.report(plan,&self.ledger,self.regional_enabled,site))

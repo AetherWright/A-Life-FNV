@@ -330,3 +330,42 @@ pool; use durable plugin/local commodity keys for physical trade; then
 procedural faction bases, recruitment, real equipment and logistics-limited
 influence before combat/territory changes. Validate live quest corridors
 and settlements before allowing Zion traffic.
+
+
+## 0.19.0 — embodied regional duties and stable foreign trade
+
+Atlas v4 extends the validated v3 regional data with a conservative screened
+actor candidate list and sampled NAVM polylines for sparse regional edges.
+Candidate screening is based on the winning NPC_ record, explicit faction
+membership, ordinary role name, no essential/script/template/preset flags,
+bounded level, and repeated enabled exterior sightings. This is a conservative
+heuristic rather than a comprehensive quest dependency analysis. Uncertain
+actor templates and creatures remain virtual or use existing proven fallback
+forms. Generic factions without a safe candidate remain abstract.
+
+The regional guest owns one independently allocated temporary formation and
+shares the global live group budget. Its duty identity consists of stable
+source/destination keys and duty category. A transient hold freezes that
+exact abstract record; native movement advances whole strategic steps,
+confirmed inventory removal credits the destination, damage/death records
+loss, and retirement releases resources. It does not introduce a second
+stockpile, spawn WorldSim agents, modify vanilla NPCs, or relocate existing
+quest actors. During live binding the freight manifest is carried on the
+leader. A failed path/cell/template validation yields no promotion. Native
+movement follows loaded targets on the verified polyline. Near a destination
+the formation can sandbox while the player remains nearby. Regional trade
+interaction is not yet exposed; legacy caravans retain the Road Exchange.
+
+Merchant stock now stores non-base-origin stacks via a durable normalized
+FormKey, with original base-master numeric keys retained for backwards
+compatibility. Runtime identities round-trip through forms::resolve and
+a verified slot cache. The market restores total counts transactionally,
+retains a prior manifest on missing/invalid identity and excludes equipment/
+quest items. Production/demand and strategic cargo remain classified by the
+seven verified commodities, not by arbitrary mod item records.
+
+Future: materialize more simultaneous regional duties only within measured
+budget; improve route handoff and procedural role screening based on live
+tests; support safe item role classification for dynamic freight and faction
+stock. Faction home bases, recruitment, territorial influence and warfare
+will need their own carefully bounded module; Zion migration remains later.

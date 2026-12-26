@@ -1,6 +1,7 @@
-"""Build a capacity-scale ATLAS v3 test bake, not game assets."""
+"""Build a capacity-scale ATLAS v4 test bake, not game assets."""
 from pathlib import Path
 import sys
+import json
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from tools import mojave as m
 
@@ -35,10 +36,25 @@ def make():
             dict(id=0x02000011,editor="Zion",policy=2,factions={0x02000800:3}),
             dict(id=0x03000011,editor="Divide",policy=0,factions={})]
     a["region"]=m.regional_atlas(a,edges,marks,{"markers":{}},worlds,evidence,catalog)
-    a["version"]=3
+    a["version"]=4
+    a["live"]=m.live_atlas(a,edges,evidence)
+    a["live"]["actors"]=[dict(faction=0xA46E7,id=0x04000801,count=3,female=True,level=18,name="Fixture NCR Marine")]
+    # Exercise a realistic large load order, with a different engine slot
+    # for the mod candidate and its commodity. Stress dense regional edges.
+    for edge in a["live"]["paths"]:
+        p,q=edge["points"][0],edge["points"][-1]
+        edge["points"]=[tuple(x+(y-x)*k/23 for x,y in zip(p,q)) for k in range(24)]
+    # A deterministic patrol route and freight route, far from default
+    # classic lanes, for the live guest handoff.
+    r=a["region"]
+    path=next(l for l in r["links"] if r["nodes"][l["a"]]["kind"]==2 and l["length"]>=1500 and r["nodes"][l["b"]]["kind"]!=3)
+    def key(i):return f"falloutnv.esm:{a['nodes'][i]['id']:06x}"
+    data=dict(from_key=key(path["a"]),to_key=key(path["b"]),pos=a["nodes"][path["a"]]["xyz"],duration=(path["length"]+2047)//2048)
+    Path(sys.argv[1]).with_name("regional-live-input.json").write_text(json.dumps(data))
+
     p,q=m.center(m.HUBS[0]),m.center(m.HUBS[1])
     line=[(p[0]+(q[0]-p[0])*j/159,p[1]+(q[1]-p[1])*j/159,8370.) for j in range(160)]
-    return m.payload(dict(plugins=[dict(name=n) for n in ["FalloutNV.esm","DeadMoney.esm","HonestHearts.esm","LonesomeRoad.esm"]],
+    return m.payload(dict(plugins=[dict(name=n) for n in ["FalloutNV.esm","DeadMoney.esm","HonestHearts.esm","LonesomeRoad.esm","Marines.esp"]+[f"Fixture{i}.esp" for i in range(80)]],
                           grids=[],lanes={0:line},forms=catalog,atlas=a))
 if __name__=="__main__":
     Path(sys.argv[1]).write_bytes(make())

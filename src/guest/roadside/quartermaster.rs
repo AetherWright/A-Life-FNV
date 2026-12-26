@@ -130,7 +130,7 @@ pub(super) fn reserve_item(local: u32) -> Option<u32> {
     // A manifest may outlive a re-bake. Verify the original base ID/type,
     // not a different current named lookup.
     let role = [ARMOR, HELMET, RIFLE].into_iter().find(|r| {
-        r.local == local || crate::routes::baked_form(survey::bake(), r.slot) == Some(local)
+        r.local == local || crate::routes::baked_form(survey::base_bake(), r.slot) == Some(local)
     })?;
     resolve(local, role.kind).ok().filter(|&id| {
         warehouse::local(id) == Some(local)

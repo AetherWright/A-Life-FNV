@@ -64,6 +64,7 @@ struct Session {
 thread_local! {
     static REGIONAL_ID: Cell<u32> = const {Cell::new(0)};
     static REGIONAL_TRAFFIC_ID: Cell<u32> = const {Cell::new(0)};
+    static ACTORS_ID: Cell<u32> = const {Cell::new(0)};
     static WORLDS_ID: Cell<u32> = const {Cell::new(0)};
     static LOGISTICS_ID: Cell<u32> = const {Cell::new(0)};
     static GATES_ID: Cell<u32> = const {Cell::new(0)};
@@ -196,6 +197,7 @@ impl CodeModV03 for Mojave {
             ("ALife_Regional", &REGIONAL_ID),
             ("ALife_RegionalTraffic", &REGIONAL_TRAFFIC_ID),
             ("ALife_Worlds", &WORLDS_ID),
+            ("ALife_Actors", &ACTORS_ID),
         ] {
             id.set(
                 script::register(
@@ -354,6 +356,16 @@ impl CodeModV03 for Mojave {
     }
 
     fn call_function(id: u32, args: &[Value], _: &CallCtx) -> Result<Value, String> {
+        if id == ACTORS_ID.get() {
+            let index = args
+                .first()
+                .and_then(Value::as_int)
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+            return Ok(Value::Text(survey::atlas().map_or_else(
+                || "No baked actor metadata".into(),
+                |a| a.actors_report(index),
+            )));
+        }
         if id == WORLDS_ID.get() || id == REGIONAL_ID.get() || id == REGIONAL_TRAFFIC_ID.get() {
             let index = args
                 .first()
@@ -563,7 +575,7 @@ impl CodeModV03 for Mojave {
 
 fn outpost_stage() -> Option<u16> {
     use nvforever_codemod::{forms, quests};
-    let q = crate::routes::baked_form(survey::bake(), 10)
+    let q = crate::routes::baked_form(survey::base_bake(), 10)
         .and_then(|id| forms::resolve("FalloutNV.esm", id).ok())
         .filter(|&id| forms::form_type(id).is_ok_and(|s| s == "QUST"))
         .or_else(|| forms::by_editor_id("vMojave"))?;
@@ -575,7 +587,7 @@ fn outpost_stage() -> Option<u16> {
 fn quarry_clearance() -> Option<bool> {
     use nvforever_codemod::{actors, forms};
     let resolve = |role, fallback| {
-        let local = crate::routes::baked_form(survey::bake(), role).unwrap_or(fallback);
+        let local = crate::routes::baked_form(survey::base_bake(), role).unwrap_or(fallback);
         forms::resolve("FalloutNV.esm", local)
             .ok()
             .filter(|&id| forms::form_type(id).is_ok_and(|s| s == "ACRE"))
@@ -685,8 +697,8 @@ impl Session {
             let plan = survey::atlas().and_then(|a| {
                 region::Plan::from_atlas(
                     a,
-                    crate::routes::baked_form(survey::bake(), 4),
-                    crate::routes::baked_form(survey::bake(), 6),
+                    crate::routes::baked_form(survey::base_bake(), 4),
+                    crate::routes::baked_form(survey::base_bake(), 6),
                 )
             });
             w.configure_region(plan, settings::get().regional);

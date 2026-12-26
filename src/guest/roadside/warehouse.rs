@@ -1,7 +1,7 @@
 //! On-person stack counts are authoritative while embodied. At retirement,
-//! checkpoint them into a bounded manifest with stable FalloutNV.esm IDs.
+//! checkpoint them into a bounded manifest with stable plugin/local IDs.
 use super::*;
-use crate::warehouse::{MerchantStock, MAX_COUNT, MAX_STACKS};
+use crate::warehouse::{FormKey, MerchantStock, MAX_COUNT, MAX_STACKS};
 use std::collections::{BTreeMap, BTreeSet};
 const CAPS: u32 = 0xf;
 
@@ -13,28 +13,48 @@ pub(super) fn local(item: u32) -> Option<u32> {
     Some(local)
 }
 
-fn supported(item: u32, equipped: &BTreeSet<u32>) -> Option<u32> {
-    if equipped.contains(&item) || item == CAPS {
-        return None;
+/// Verify origin by resolving the local ID back to the exact runtime form.
+pub(super) fn identity(item: u32) -> Option<FormKey> {
+    if let Some(local) = local(item) {
+        return FormKey::new("FalloutNV.esm", local);
     }
-    let id = local(item)?;
-    // A baked identity avoids re-discovering the item category during
-    // checkpointing. Live flags still protect quest or non-playable items.
-    if survey::atlas().and_then(|a| a.item(id)).is_none()
-        && !matches!(
+    let atlas = survey::atlas()?;
+    let local = item & 0xffffff;
+    // Cache the verified slot -> plugin mapping. Always re-check the item,
+    // including if a later load changes the runtime assignment.
+    thread_local! {
+        static CACHE: std::cell::RefCell<BTreeMap<u8, usize>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+    }
+    if let Some(i) = CACHE.with(|c| c.borrow().get(&((item >> 24) as u8)).copied()) {
+        if let Some(plugin) = atlas.plugins.get(i) {
+            if forms::resolve(plugin, local).ok() == Some(item) {
+                return FormKey::new(plugin, local);
+            }
+        }
+    }
+    for (i, plugin) in atlas.plugins.iter().enumerate().skip(1) {
+        if forms::resolve(plugin, local).ok() == Some(item) {
+            CACHE.with(|c| c.borrow_mut().insert((item >> 24) as u8, i));
+            return FormKey::new(plugin, local);
+        }
+    }
+    None
+}
+
+fn supported(item: u32, equipped: &BTreeSet<u32>) -> Option<FormKey> {
+    if equipped.contains(&item)
+        || item == CAPS
+        || !matches!(
             forms::form_type(item).ok()?.as_str(),
             "ALCH" | "AMMO" | "MISC"
         )
+        || forms::keywords_or_flags(item)
+            .iter()
+            .any(|f| matches!(f.as_str(), "Quest Item" | "Non-Playable"))
     {
         return None;
     }
-    if forms::keywords_or_flags(item)
-        .iter()
-        .any(|f| matches!(f.as_str(), "Quest Item" | "Non-Playable"))
-    {
-        return None;
-    }
-    Some(id)
+    identity(item)
 }
 
 pub(super) fn capture(
@@ -54,6 +74,7 @@ pub(super) fn capture(
             .saturating_sub(cargo.into())
             .max(0) as u32,
         goods: BTreeMap::new(),
+        foreign_goods: BTreeMap::new(),
         reserve: reserve.map(|_| BTreeMap::new()),
     };
     if let (Some(ids), Some(issued)) = (reserve, stock.reserve.as_mut()) {
@@ -67,10 +88,18 @@ pub(super) fn capture(
         if row.count <= 0 || row.item == water || row.item == CAPS {
             continue;
         }
-        if let Some(local) = supported(row.item, &equipment) {
-            if stock.goods.len() >= MAX_STACKS
-                || stock.goods.insert(local, row.count as u32).is_some()
-            {
+        if let Some(key) = supported(row.item, &equipment) {
+            let (plugin, local) = key.parts()?;
+            let n = row.count as u32;
+            if stock.goods.len() + stock.foreign_goods.len() >= MAX_STACKS {
+                return None;
+            }
+            let duplicate = if plugin == "falloutnv.esm" {
+                stock.goods.insert(local, n).is_some()
+            } else {
+                stock.foreign_goods.insert(key, n).is_some()
+            };
+            if duplicate {
                 return None;
             }
         }
@@ -112,13 +141,30 @@ pub(super) fn restore(id: u32, water: u32, cargo: u8, stock: &MerchantStock) -> 
     for (&local, &qty) in &stock.goods {
         let item = forms::resolve("FalloutNV.esm", local).map_err(message)?;
         if item == water
-            || supported(item, &equipment) != Some(local)
+            || supported(item, &equipment) != FormKey::new("FalloutNV.esm", local)
             || !matches!(
                 forms::form_type(item).as_deref(),
                 Ok("ALCH" | "AMMO" | "MISC")
             )
         {
             return Err("stored item no longer eligible for restoration".into());
+        }
+        targets.insert(item, qty as i32);
+    }
+    for (key, &qty) in &stock.foreign_goods {
+        let (plugin, local) = key.parts().ok_or("invalid saved item identity")?;
+        let original = survey::atlas()
+            .and_then(|a| {
+                a.plugins
+                    .iter()
+                    .find(|name| name.eq_ignore_ascii_case(plugin))
+            })
+            .ok_or("saved item plugin not in active bake; retained manifest")?;
+        let item = forms::resolve(original, local).map_err(message)?;
+        if supported(item, &equipment).as_ref() != Some(key)
+            || targets.get(&item).is_some_and(|&n| n != 0)
+        {
+            return Err("stored foreign item no longer eligible".into());
         }
         targets.insert(item, qty as i32);
     }

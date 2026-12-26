@@ -180,7 +180,7 @@ class Graph(unittest.TestCase):
 
     def test_logistics(self):
         a = self.graph(fixture(evidence=True))["atlas"]
-        self.assertEqual(a["version"],3)
+        self.assertEqual(a["version"],4)
         data=a["logistics"]["nodes"]
         self.assertEqual(data[0]["evidence"]["ncr"],[0x902])
         self.assertEqual(data[0]["evidence"]["doors"],[0x905])
@@ -352,7 +352,7 @@ class Graph(unittest.TestCase):
             with zipfile.ZipFile(src, "w") as out:
                 for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
                     root = "NVForever/CodeMods/" + name + "/"
-                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.18.0"')
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.19.0"')
                     out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
             with zipfile.ZipFile(src, "a") as out:
                 out.writestr("NVForever/CodeMods/alife-fnv/config.toml", "[debug_markers]\ntype=\"bool\"\ndefault=false")
@@ -502,7 +502,7 @@ class Graph(unittest.TestCase):
     def test_region_routes_are_verified_graph_paths_and_quarry_gate(self):
         g=self.graph(fixture(evidence=True))
         a=g["atlas"]; r=a["region"]
-        self.assertEqual(a["version"],3)
+        self.assertEqual(a["version"],4)
         self.assertGreater(len(r["links"]),0)
         self.assertEqual(sum(n["kind"]==3 for n in r["nodes"]),2)
         edges={(a,b):d for a,b,d in a["edges"]}
@@ -516,6 +516,37 @@ class Graph(unittest.TestCase):
         g["nodes"][0x999]=dict(name="Quarry Junction",disabled=False,xyz=g["edges"][0]["path"][0])
         r2=m.regional_atlas(a,g["edges"],g["nodes"],g["ranger"],g["worldspaces"],evidence,g["forms"])
         self.assertTrue(any(link["quarry"] for link in r2["links"]))
+
+    def test_actor_selection_winning_metadata_and_repeated_placements(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            base, mod, patch=[root/n for n in ("FalloutNV.esm","Marines.esp","Patch.esp")]
+            base.write_bytes(fixture(evidence=True))
+            def header(*names):
+                return rec(b"TES4",0,b"".join(sub(b"MAST",n.encode()+b"\0") for n in names))
+            def npc(fid, label, flags=0, extra=b""):
+                acbs=bytearray(24)
+                acbs[:4]=pack("<I",flags)
+                acbs[8:10]=pack("<H",18)
+                return rec(b"NPC_",fid,sub(b"EDID",b"MockMarine\0")+sub(b"FULL",label+b"\0")+
+                    sub(b"ACBS",acbs)+sub(b"SNAM",pack("<IB3x",0xA46E7,0))+extra)
+            def placement(fid,base,flags=0,extra=b""):
+                xy=m.center(m.HUBS[1])
+                return rec(b"ACHR",fid,sub(b"NAME",pack("<I",base))+sub(b"DATA",pack("<6f",*xy,8376,0,0,0))+extra,flags)
+            rows=[npc(0x01000801,b"NCR Marine",1),npc(0x01000802,b"NCR Marine",2),
+                  npc(0x01000803,b"NCR Marine",extra=sub(b"SCRI",pack("<I",1))),
+                  npc(0x01000804,b"President NCR Trooper"),npc(0x01000805,b"NCR Marine",extra=sub(b"TPLT",pack("<I",0x901))),
+                  npc(0x01000806,b"NCR Marine"),npc(0x01000807,b"NCR Marine")]
+            actors=b"".join(placement(0x01001000+i*4+j,0x01000801+i,0x800 if i==5 and j==1 else 0)
+                            for i in range(7) for j in range(2))
+            mod.write_bytes(header(base.name)+group(b"NPC_",0,b"".join(rows))+
+                group(b"WRLD",0,group(11,1,group(40,6,group(40,8,actors)))))
+            patch.write_bytes(header(base.name,mod.name)+group(b"NPC_",0,npc(0x01000807,b"NCR Marine",2)))
+            g=m.bake([base,mod,patch])
+            candidates=g["atlas"]["live"]["actors"]
+            self.assertEqual([(r["id"],r["faction"],r["female"],r["level"]) for r in candidates],[(0x01000801,0xA46E7,True,18)])
+            self.assertTrue(g["atlas"]["live"]["paths"])
+            self.assertIn(b"AIDX",m.payload(g))
 
     def test_plugin_table_rejects_corruption(self):
         names=["FalloutNV.esm","DLC.esm"]

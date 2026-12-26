@@ -43,3 +43,13 @@ description = "Open the roadside trade ledger with two inventories and a combine
 type = "bool"
 default = true
 description = "Enable procedural regional settlement freight and virtual patrol duties from a fresh 0.18+ Mojave bake. Turning it off pauses regional movement without discarding stocks."
+
+[faction_variants]
+type = "bool"
+default = true
+description = "Mix screened faction-aligned actor bases from your active bake into ordinary patrols and convoy escorts. Dedicated Rangers and quartermasters retain their roles."
+
+[regional_live]
+type = "bool"
+default = true
+description = "Allow one procedural regional duty to materialize within the shared live party limit. Requires a 0.19+ bake."

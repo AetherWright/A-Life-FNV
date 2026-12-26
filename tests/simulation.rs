@@ -330,6 +330,11 @@ fn merchant_manifest_survives_saves_but_not_destruction() {
         caps: 42,
         water_extra: 2,
         goods: [(123, 17)].into(),
+        foreign_goods: [(
+            alife_fnv::warehouse::FormKey::new("Mod.esp", 0x123).unwrap(),
+            9,
+        )]
+        .into(),
         reserve: None,
     };
     assert!(world.set_merchant_stock(0, stock.clone()));
