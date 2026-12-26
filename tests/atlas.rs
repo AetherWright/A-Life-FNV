@@ -73,3 +73,31 @@ fn v2_routes_require_real_decreasing_edges() {
     b[row2 + 11] = 1;
     assert!(Atlas::decode(&b).is_none());
 }
+
+#[test]
+fn atlas_keeps_plugin_scoped_items_and_nodes() {
+    let mut data = sample();
+    // Second node's marker and cell both originate in the DLC.
+    data[8 + 28 + 3] = 1;
+    data[8 + 28 + 7] = 1;
+    // The second stack's ID uses the same plugin namespace.
+    data[8 + 56 + 8 + 5 + 3] = 1;
+    assert!(Atlas::decode(&data).is_none());
+    let mut wrapper = b"ALP1\x02\x0dFalloutNV.esm\x07DLC.esmALR2".to_vec();
+    wrapper.extend(0u32.to_le_bytes());
+    wrapper.extend(b"ALR1");
+    wrapper.extend([0; 20]);
+    wrapper.extend(b"AIDX");
+    wrapper.extend((data.len() as u32).to_le_bytes());
+    wrapper.extend(&data);
+    let atlas = Atlas::from_bake(&wrapper).unwrap();
+    assert_eq!(atlas.identity(atlas.nodes[1].id), Some(("DLC.esm", 9)));
+    assert_eq!(atlas.identity(atlas.nodes[1].cell), Some(("DLC.esm", 12)));
+    assert_eq!(atlas.item(0x0100012d), Some(ItemKind::Ammo));
+    assert_eq!(atlas.item(301), None);
+    assert!(atlas.report(Some(1)).contains("DLC.esm:000009"));
+    // Unknown origin slot must fail, not map to the base master.
+    let pos = wrapper.len() - data.len() + 8 + 28 + 3;
+    wrapper[pos] = 2;
+    assert!(Atlas::from_bake(&wrapper).is_none());
+}

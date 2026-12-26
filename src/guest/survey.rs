@@ -27,12 +27,66 @@ fn player() -> Option<Point> {
     point.iter().all(|x| x.is_finite()).then_some(point)
 }
 
-pub(super) fn bake() -> &'static [u8] {
+fn raw_bake() -> &'static [u8] {
     // The ZIP baker can populate this data slot after compilation.
     static SLOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/roads.bin"));
     let data = std::hint::black_box(SLOT);
     let len = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
     data[20..].get(..len).unwrap_or_default()
+}
+
+/// The pinned forms API distinguishes an unloaded plugin from a loaded
+/// plugin with no record at local ID zero. Never use zero as an actual form.
+fn available() -> bool {
+    use nvforever_codemod::{forms, types::ErrorCode};
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let data = raw_bake();
+        let Some((names, _)) = crate::routes::plugin_table(data) else {
+            log::write(log::Level::Warn, "A-Life: invalid baked plugin table");
+            return false;
+        };
+        if names.len() == 1 {
+            return true;
+        }
+        for name in names {
+            if let Err(e) = forms::resolve(name, 0) {
+                if e.code != ErrorCode::NotFound {
+                    log::write(log::Level::Warn, &format!(
+                        "A-Life: cannot verify baked plugin {name}: {}. Re-bake the active load order.", e.message));
+                    return false;
+                }
+            }
+        }
+        true
+    })
+}
+
+pub(super) fn bake() -> &'static [u8] {
+    if available() {
+        raw_bake()
+    } else {
+        &[]
+    }
+}
+
+pub(super) fn plugin_report() -> String {
+    if raw_bake().is_empty() {
+        return "No baked plugin data".into();
+    }
+    let Some((names, _)) = crate::routes::plugin_table(raw_bake()) else {
+        return "Invalid baked plugin table".into();
+    };
+    format!(
+        "Baked plugin order ({}; {}): {}",
+        names.len(),
+        if available() {
+            "available"
+        } else {
+            "disabled: missing/unverified plugin"
+        },
+        names.join(" -> ")
+    )
 }
 
 pub(super) fn atlas() -> Option<&'static crate::atlas::Atlas> {
@@ -46,7 +100,11 @@ impl Survey {
     pub fn load(&mut self) {
         let lanes = bake();
         if lanes.is_empty() && !cfg!(feature = "debug-proxies") {
-            let note = "A-Life: no baked map. Run mojave.py from the A-Life FNV GitHub page for better road traffic.";
+            let note = if raw_bake().is_empty() {
+                "A-Life: no baked map. Run mojave.py from the A-Life FNV GitHub page for better road traffic."
+            } else {
+                "A-Life: baked plugin data unavailable. Re-bake the active load order; using automatic roads."
+            };
             log::write(log::Level::Warn, note);
             if settings::get().notice {
                 let _ = nvforever_codemod::ui::show_message(note);

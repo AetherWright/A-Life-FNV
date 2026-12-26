@@ -49,6 +49,7 @@ pub struct Logistics {
 }
 #[derive(Default, Debug)]
 pub struct Atlas {
+    pub plugins: Vec<String>,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub items: Vec<(u32, ItemKind)>,
@@ -83,14 +84,16 @@ impl Reader<'_> {
         Some(std::str::from_utf8(s).ok()?.to_owned())
     }
 }
-fn valid_id(i: u32) -> bool {
-    (1..=0xffffff).contains(&i)
-}
 impl Atlas {
     pub fn from_bake(bytes: &[u8]) -> Option<Self> {
-        Self::decode(crate::routes::atlas_data(bytes)?)
+        let (names, _) = crate::routes::plugin_table(bytes)?;
+        Self::decode_with_plugins(crate::routes::atlas_data(bytes)?, &names)
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        Self::decode_with_plugins(bytes, &["FalloutNV.esm"])
+    }
+    fn decode_with_plugins(bytes: &[u8], plugins: &[&str]) -> Option<Self> {
+        let valid_id = |id| crate::routes::valid_baked_id(id, plugins.len());
         let mut r = Reader(bytes);
         let version = r.u8()?;
         if !matches!(version, 1 | 2) {
@@ -105,7 +108,10 @@ impl Atlas {
         if n > 512 || e > 4096 || i > 8192 || p > LEGACY_ROADS {
             return None;
         }
-        let mut out = Self::default();
+        let mut out = Self {
+            plugins: plugins.iter().map(|n| (*n).to_owned()).collect(),
+            ..Self::default()
+        };
         let mut last = 0;
         for _ in 0..n {
             let (id, cell) = (r.u32()?, r.u32()?);
@@ -270,6 +276,18 @@ impl Atlas {
             }
         })
     }
+    pub fn identity(&self, id: u32) -> Option<(&str, u32)> {
+        if !crate::routes::valid_baked_id(id, self.plugins.len()) {
+            return None;
+        }
+        Some((&self.plugins[(id >> 24) as usize], id & 0xffffff))
+    }
+    fn label(&self, id: u32) -> String {
+        self.identity(id).map_or_else(
+            || format!("invalid {id:08X}"),
+            |(plugin, local)| format!("{plugin}:{local:06X}"),
+        )
+    }
     pub fn report(&self, node: Option<usize>) -> String {
         if let Some(index) = node {
             let Some(n) = self.nodes.get(index) else {
@@ -292,10 +310,10 @@ impl Atlas {
                     format!(" | next: {}", self.nodes[r.next as usize].name)
                 });
             format!(
-                "Node {index} {} | marker {:06X} | cell {:06X} | type {} | {} links | {hub}{detail}{hop}",
+                "Node {index} {} | marker {} | cell {} | type {} | {} links | {hub}{detail}{hop}",
                 n.name,
-                n.id,
-                n.cell,
+                self.label(n.id),
+                self.label(n.cell),
                 n.icon,
                 self.neighbors(index).count()
             )
@@ -313,11 +331,12 @@ impl Atlas {
                 format!(" | {components} components | {cuts} cut-nodes | hub routes baked")
             };
             format!(
-                "Atlas: {} reachable markers | {} connections | {} item IDs | {} lane profiles{detail}",
+                "Atlas: {} reachable markers | {} connections | {} item IDs | {} lane profiles | {} baked plugins{detail}",
                 self.nodes.len(),
                 self.edges.len(),
                 self.items.len(),
-                self.profiles.iter().flatten().count()
+                self.profiles.iter().flatten().count(),
+                self.plugins.len()
             )
         }
     }

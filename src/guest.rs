@@ -392,12 +392,15 @@ impl CodeModV03 for Mojave {
             })));
         }
         if id == ATLAS_ID.get() {
+            if args.first().and_then(Value::as_int) == Some(-1) {
+                return Ok(Value::Text(survey::plugin_report()));
+            }
             let node = args
                 .first()
                 .and_then(Value::as_int)
                 .and_then(|n| usize::try_from(n).ok());
             return Ok(Value::Text(survey::atlas().map_or_else(
-                || "No atlas: re-bake FalloutNV.esm with 0.12.0 mojave.py".into(),
+                || "No atlas: re-bake your plugin load order with mojave.py".into(),
                 |a| a.report(node),
             )));
         }

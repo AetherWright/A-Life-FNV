@@ -352,7 +352,7 @@ class Graph(unittest.TestCase):
             with zipfile.ZipFile(src, "w") as out:
                 for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
                     root = "NVForever/CodeMods/" + name + "/"
-                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.16.0"')
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.17.0"')
                     out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
             with zipfile.ZipFile(src, "a") as out:
                 out.writestr("NVForever/CodeMods/alife-fnv/config.toml", "[debug_markers]\ntype=\"bool\"\ndefault=false")
@@ -369,6 +369,96 @@ class Graph(unittest.TestCase):
                         self.assertEqual(a.read(key), b.read(key))
             with self.assertRaises(ValueError):
                 m.personalize(dest, src, data)
+
+    def test_multiple_plugins_merge_by_master_identity(self):
+        a, b = m.center(m.HUBS[1]), m.center(m.HUBS[2])
+        points = [tuple(x+(y-x)*j/159 for x,y in zip(a,b)) for j in range(160)]
+        def header(*masters):
+            return rec(b"TES4",0,b"".join(sub(b"MAST",name.encode()+b"\0")+sub(b"DATA",bytes(8)) for name in masters))
+        def world(data):
+            return group(b"WRLD",0,group(11,1,data))
+        def cell(fid, data):
+            return group(fid,6,group(fid,9,data))
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            base, unrelated, dlc, patch = [root/n for n in ("FalloutNV.esm","Other.esm","DLC.esm","Patch.esp")]
+            base.write_bytes(fixture(evidence=True))
+            # Both plugins have a new item with the very same local ID.
+            unrelated.write_bytes(header("FalloutNV.esm")+
+                group(b"ALCH",0,rec(b"ALCH",0x01000801,sub(b"EDID",b"OtherAid\0"))))
+            # DLC uses GRA-like out-of-range self index 0x02.
+            dlc.write_bytes(header("FalloutNV.esm")+
+                group(b"ALCH",0,rec(b"ALCH",0x02000801,sub(b"EDID",b"DLCAid\0")))+
+                group(b"LTEX",0,rec(b"LTEX",0x01000802,sub(b"EDID",b"dirtroad\0")))+
+                world(cell(40,marker(0x01000803,b"DLC Camp",points[35])+
+                    marker(4,b"Renamed",points[33]))+
+                    cell(41,rec(b"LAND",71,sub(b"BTXT",pack("<IB3x",0x01000802,0))))+
+                    # Replace the second mesh with a new DLC mesh at a new cell.
+                    cell(42,rec(b"NAVM",100,b"",0x20))+
+                    rec(b"CELL",0x01000804,sub(b"XCLC",pack("<ii",-18,-20)))+
+                    cell(0x01000804,mesh(0x01000805,0x01000804,points[80:],101,True,0,False))+
+                    cell(41,mesh(101,41,points[:80],0x01000805,False,0,False)))+
+                group(b"WRLD",0,rec(b"WRLD",0x01000806,sub(b"EDID",b"DLCWorld\0"))+
+                    group(0x01000806,1,rec(b"CELL",0x01000807,sub(b"XCLC",pack("<ii",-99,-99))))))
+            # Patch uses its MAST index 1 for DLC even though DLC is the
+            # third *loaded* plugin. Override DLC's marker & remove base data.
+            patch.write_bytes(header("FalloutNV.esm","DLC.esm")+
+                group(b"NPC_",0,rec(b"NPC_",0x901,sub(b"EDID",b"TestNPC\0")))+
+                world(cell(40,marker(0x01000803,b"Patched camp",points[35])+
+                    rec(b"REFR",5,b"",0x20)+rec(b"REFR",0x905,sub(b"NAME",pack("<I",0x906))))+
+                    cell(41,rec(b"LAND",71,sub(b"BTXT",pack("<IB3x",0x01000802,0))))))
+            paths=[base,unrelated,dlc,patch]
+            forms, evidence, manifest={},dict(npc_factions={},placements=[]),{}
+            cells,layers,roads,meshes,marks=m.load(paths,forms,evidence,manifest)
+            self.assertIn(0x01000801,forms)
+            self.assertIn(0x02000801,forms)
+            self.assertEqual(marks[0x02000803]["name"],"Patched camp")
+            self.assertEqual(marks[4]["name"],"Renamed")
+            self.assertNotIn(5,marks)
+            self.assertNotIn(100,meshes)
+            self.assertEqual(m.u32(meshes[101][3][4:]),0x02000805)
+            self.assertEqual(meshes[0x02000805][0],0x02000804)
+            self.assertIn(0x02000802,roads)
+            self.assertEqual(m.u32(layers[41][0][1]),0x02000802)
+            self.assertNotIn(0x02000807,cells)
+            self.assertEqual(evidence["npc_factions"][0x901],set())
+            self.assertFalse(any(ref==0x905 for ref,*_ in evidence["placements"]))
+            self.assertEqual([w["editor"] for w in manifest["worldspaces"]],["WastelandNV","Elsewhere","DLCWorld"])
+            g=m.bake(paths)
+            self.assertIn(1,g["lanes"])
+            self.assertIn((-18,-20,0x02000804),g["grids"])
+            self.assertIn((0x02000801,1),g["atlas"]["items"])
+            blob=m.payload(g)
+            names,body=m.split_plugins(blob)
+            self.assertEqual(names,[p.name for p in paths])
+            self.assertTrue(body.startswith(b"ALR2"))
+            # Reordering two independent plugins changes the bake-local
+            # index, NOT the plugin/local form identity or geometry.
+            g2=m.bake([base,dlc,unrelated,patch])
+            self.assertEqual(g["lanes"],g2["lanes"])
+            self.assertEqual(g2["nodes"][0x01000803]["name"],"Patched camp")
+            with self.assertRaisesRegex(ValueError,"must be supplied before"):
+                m.bake([base,patch,dlc])
+            with self.assertRaisesRegex(ValueError,"duplicate"):
+                m.bake([base,dlc,dlc])
+            order=root/"plugins.txt"
+            order.write_text("# Exported order\n*Other.esm\n*dlc.ESM\nPatch.esp\n")
+            self.assertEqual(m.load_order_file(base,order),[base,unrelated,dlc])
+            order.write_text("FalloutNV.esm\nDLC.esm\nPatch.esp\n")
+            self.assertEqual(m.load_order_file(base,order),[base,dlc,patch])
+            order.write_text("Missing.esm\n")
+            with self.assertRaisesRegex(ValueError,"exactly one"):
+                m.load_order_file(base,order)
+
+    def test_plugin_table_rejects_corruption(self):
+        names=["FalloutNV.esm","DLC.esm"]
+        h=m.plugin_header(names)
+        self.assertEqual(m.split_plugins(h+b"ALR2"),(names,b"ALR2"))
+        for bad in (h[:-1],h+b"ALR1",b"ALP1\x02\x00",b"ALP1\xff"):
+            with self.assertRaises(ValueError):
+                m.split_plugins(bad)
+        with self.assertRaises(ValueError):
+            m.plugin_header(["FalloutNV.esm","falloutnv.ESM"])
 
     def test_alpha(self):
         data = [(b"ATXT", pack("<IB3x", 2, 3)), (b"VTXT", pack("<H2xf", 18, 0.8))]

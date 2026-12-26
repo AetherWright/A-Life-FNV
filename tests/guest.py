@@ -141,6 +141,21 @@ calls = {
     "show-message": notices.append,
 }
 
+# Simulate a runtime load order that is deliberately not the bake order.
+plugin_calls = []
+if "--multi" in sys.argv or "--missing-plugin" in sys.argv:
+    def plugin_resolve(plugin, local):
+        plugin_calls.append((plugin, local))
+        if plugin == "DLC.esm":
+            if "--missing-plugin" in sys.argv:
+                return record(code="not-loaded", message="plugin is not loaded")
+            if local == 0x804:
+                return 0x07000804
+        if local == 0:
+            return record(code="not-found", message="unknown form")
+        return local
+    calls["resolve"] = plugin_resolve
+
 config = Config()
 config.consume_fuel = True
 engine = Engine(config)
@@ -207,6 +222,37 @@ if split:
     ]:
         result = workers[PATROLS]("on-interop-call", caller, "traffic_v1", body)
         assert result.code == reason
+
+if "--multi" in sys.argv or "--missing-plugin" in sys.argv:
+    import math
+    ctx = record(calling_ref=None,self_ref=None,unit="console")
+    def cmd(n, arg=None):
+        return invoke("call-function",n,[] if arg is None else [Variant("int",arg)],ctx).payload
+    def tick(n=1):
+        for _ in range(n): event("tick",0.5)
+    road.mojave=False
+    event("new-game")
+    tick()
+    report=cmd(22,-1)
+    assert "FalloutNV.esm -> DLC.esm" in report,report
+    if "--missing-plugin" in sys.argv:
+        assert "disabled" in report and "automatic" in cmd(18,0), (report,cmd(18,0))
+        assert ("DLC.esm",0) in plugin_calls
+        print("Missing baked plugin disables combined data, automatic fallback passed.")
+        sys.exit(0)
+    assert "available" in report and "baked" in cmd(18,0), (report,cmd(18,0))
+    dx,dy=4/math.hypot(4,14),-14/math.hypot(4,14)
+    road.player=record(x=-71680.+8200*dx,y=2048.+8200*dy,z=8370.)
+    road.mojave=True
+    road.terrain=8364.
+    road.indexed=0x07000804
+    road.range=None
+    road.actual_poses=True
+    tick(4)
+    assert ("DLC.esm",0x804) in plugin_calls,plugin_calls
+    assert road.actors and road.moves,cmd(7)
+    print(f"Multi-plugin baked cell resolved by origin at runtime slot 7. Peak fuel = {max(fuel):,}")
+    sys.exit(0)
 
 # The real guest reads both original creature references. Neither a single
 # boss death nor a missing record may unlock the western corridor.

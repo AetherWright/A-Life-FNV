@@ -1,8 +1,12 @@
-# A-Life FNV · 0.16.0
+# A-Life FNV · 0.17.0
 
 Three Rust code mods for **NVForever v0.10.1**. Six caravans, three regular patrols and three raiding parties travel between eight original Mojave hubs. A fresh local bake enables up to four additional Ranger patrols across seven Ranger stations/Camp Golf (16 virtual parties total). Up to three caravans or patrols by default can become groups of two to six NPCs walking along their current routes; the cap is configurable.
 
 [Implementation plan](docs/PLAN.md) · [Roadside encounters](src/guest/roadside.rs) · [Supplies](src/guest/roadside/supplies.rs) · [Shop deliveries](src/guest/shops.rs) · [Simulation](src/lib.rs) · [Map](src/map.rs)
+
+## 0.17: load-order-aware baking
+
+The baker accepts multiple masters and plugins, resolves every TES4 MAST slot against the supplied load order, and merges the winning records before constructing the Mojave graph. Baked identities record the originating plugin and 24-bit local ID. NVForever resolves new exterior cells by filename, not by a baked runtime slot. DLC and mod-added items are indexed for future economies, but the existing merchant inventory and quartermaster role ABI still persist only base-master identities. No save migration is needed.
 
 ## Settings and live-party lifecycle
 
@@ -100,31 +104,58 @@ The quartermaster carries reserved stock as actual actor inventory, not a trade 
 If you already baked with 0.8.0, reuse the result from the same game master:
 
 ```sh
-python3 mojave.py --reuse-roads road-test/roads.bin --template ALife-FNV-0.16.0.zip --out traffic-test
+python3 mojave.py --reuse-roads road-test/roads.bin --template ALife-FNV-0.17.0.zip --out traffic-test
 ```
 
 Install the generated local ZIP in `traffic-test`. Older bakes retain their existing data. A 0.15 or newer bake is needed for the corrected Ranger approaches; the existing AFID form catalog supplies the commodity identities. Older bakes remain usable. A mod without any baked lanes logs a warning and optionally shows a message at save load.
 
-The standard ZIP runs with automatic navigation and saved walks. To customize it, put a clean `ALife-FNV-0.16.0.zip` and [mojave.py](tools/mojave.py) in the same directory. With Python 3.11 or newer, run this there, replacing the path with your own game master.
+The standard ZIP runs with automatic navigation and saved walks. To customize it, put a clean `ALife-FNV-0.17.0.zip` and [mojave.py](tools/mojave.py) in the same directory. With Python 3.11 or newer, run this there, replacing the path with your own game master.
 
 ```sh
-python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.16.0.zip
+python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.17.0.zip
 ```
 
-This only reads your master. It writes a local graph, a compact road file and **`generated/ALife-FNV-0.16.0-local.zip`**. Install that ZIP instead of the template. No Rust, fnvtool or Python packages are needed for this method. Keep the output local. New runs reuse those output names. A zero-lane run produces no new ZIP. Check the printed filename before installing.
+This only reads your plugins. It writes a local graph, a compact road file and **`generated/ALife-FNV-0.17.0-local.zip`**. Install that ZIP instead of the template. No Rust, fnvtool or Python packages are needed for this method. Keep the output local. New runs reuse those output names. A zero-lane run produces no new ZIP. Check the printed filename before installing.
 
 - `ALife_Road 1` should say **baked** if the Primm–Outpost route was found. A **recorded** walk wins over baked data on that save. Missing original lanes use **automatic** navigation; missing Ranger lanes stay disabled. Testing a staged pass too far from a baked route also uses automatic navigation.
-- Check the generator's `stats` and `Missing lanes` lines. A partial bake is allowed. `generated/mojave.json` lists marker coordinates, anchors, nearby edges, the eight hub matches and results for the ten travel lanes. The ten original lanes still support caravans and regular patrols; eleven optional station links have a separate validation path. The new atlas is an additional compact, versioned data block; inspect it using `ALife_Atlas` and `ALife_Atlas 0`. The JSON records marker/cell IDs, anchored positions, icon types, sparse links and network distance to the nearest confirmed hub. Unconnected components have no assigned hub (255 in JSON). Road profiles record length, cumulative climb/descent, maximum sampled grade and approximate painted-road share. The baker also indexes base-master Aid, Ammo and Misc IDs for inventory checkpoints. Version 2 of the atlas adds components, graph cut-nodes/cut-edge endpoints, and per-marker cost and next hop toward each confirmed hub. These are strategic shortcuts, not guaranteed physical road bridges or new live routes. Counts and reference IDs of nearby enabled, explicitly factioned exterior NPCs, four known merchant bases and linked exterior doors are recorded as proximity evidence only (within 4,096 horizontal units and 512 vertical units, assigned to the nearest snapped marker). Interior actors, inherited faction membership, quest conditions, ownership and door destination/navmesh accessibility are not established by this analysis. Runtime uses bounded counts, graph catchment distances and verified lane profiles; the JSON keeps the evidence IDs for review.
-- The baker also reports verified local form IDs for known NPC, faction, consumable, ammunition, armor, weapon and quest roles. The runtime resolves those IDs against FalloutNV.esm and checks record types; unresolved roles use existing fallback lookups. The catalog is deliberately narrow, not a generic mod/load-order resolver. This version supports the base master alone. It cannot see DLC or mod overrides, quest-enabled obstacles or dynamic roadblocks. Recheck bridges, fences and gates in game. Keep a separate test save.
+- Check the generator's `stats` and `Missing lanes` lines. A partial bake is allowed. `generated/mojave.json` lists marker coordinates, anchors, nearby edges, the eight hub matches and results for the ten travel lanes. The ten original lanes still support caravans and regular patrols; eleven optional station links have a separate validation path. The new atlas is an additional compact, versioned data block; inspect it using `ALife_Atlas` and `ALife_Atlas 0`. The JSON records marker/cell IDs, anchored positions, icon types, sparse links and network distance to the nearest confirmed hub. Unconnected components have no assigned hub (255 in JSON). Road profiles record length, cumulative climb/descent, maximum sampled grade and approximate painted-road share. The baker indexes Aid, Ammo and Misc IDs from all supplied plugins; vanilla identities still drive the persistent inventory checkpoints. Version 2 of the atlas adds components, graph cut-nodes/cut-edge endpoints, and per-marker cost and next hop toward each confirmed hub. These are strategic shortcuts, not guaranteed physical road bridges or new live routes. Counts and reference IDs of nearby enabled, explicitly factioned exterior NPCs, four known merchant bases and linked exterior doors are recorded as proximity evidence only (within 4,096 horizontal units and 512 vertical units, assigned to the nearest snapped marker). Interior actors, inherited faction membership, quest conditions, ownership and door destination/navmesh accessibility are not established by this analysis. Runtime uses bounded counts, graph catchment distances and verified lane profiles; the JSON keeps the evidence IDs for review.
+- The baker also reports verified local form IDs for known NPC, faction, consumable, ammunition, armor, weapon and quest roles. The runtime resolves those IDs against FalloutNV.esm and checks record types; unresolved roles use existing fallback lookups. The role catalog is deliberately narrow and remains tied to vanilla origin IDs. The graph sees supplied DLC and mod overrides, but cannot predict quest-enabled obstacles or dynamic roadblocks. Recheck bridges, fences and gates in game. Keep a separate test save.
+
+### Bake the actual active load order
+
+Do not select every file in Data indiscriminately. Supply the same active files in the same order as NVForever. The base file must be first. For a short list, repeat `--plugin`; paths can point to separate mod-manager directories:
+
+```sh
+python3 mojave.py "/path/to/Data/FalloutNV.esm" \
+  --plugin "/path/to/Data/DeadMoney.esm" \
+  --plugin "/path/to/Data/HonestHearts.esm" \
+  --plugin "/path/to/Data/MyMojavePatch.esp" \
+  --template ALife-FNV-0.17.0.zip --road-first --out multi-test
+```
+
+The example assumes those plugins are active and in that order. For a full order exported to a text file, use one plugin filename per line:
+
+```sh
+python3 mojave.py "/path/to/Data/FalloutNV.esm" \
+  --load-order "/path/to/plugins.txt" \
+  --template ALife-FNV-0.17.0.zip --road-first --out multi-test
+```
+
+Use an **ordered** export (not a merely alphabetical list). If any entries begin with `*`, the script includes only starred entries; otherwise all listed entries are used. Comments beginning with # or ; are ignored. FalloutNV.esm is inserted first if omitted. The default lookup directory is the base master's directory; use `--data-dir` for a different merged Data directory. Missing or ambiguous filenames, duplicate plugins and dependencies appearing after dependents cause an error. No mods are silently enabled or auto-sorted.
+
+- The winning records supply WastelandNV cells, map markers, NAVM links, LAND road paint, item types, faction memberships and nearby exterior placements. Deleted records remove old facts; initially disabled markers/navmeshes do not contribute routes. Non-Mojave worldspaces are listed, but do not yet get autonomous parties or baked routes. A single-master run and older ALR2 files remain supported.
+- The JSON adds a `plugins` manifest (master dependencies, file sizes and SHA-256 hashes), `worldspaces` inventory and `item_catalog` (plugin/local ID, last winning plugin, editor ID and record type). Graph numeric IDs use the manifest index in the high byte. Do **not** save those numeric IDs as durable identities across different bakes. Use filename + local ID. The compact ALP1 header carries that mapping to the Wasm guest.
+- `ALife_Atlas -1` lists the baked order and availability. `ALife_Atlas` reports how many plugins were included; individual node reports identify marker and cell by origin filename and local ID. If a baked plugin is not loaded, the guest ignores the combined bake and falls back to saved surveys/automatic navigation. The current API cannot fully enumerate the engine's plugin order or compare file hashes; **re-bake after changing the active load order or plugin files**, even if the names are unchanged. Previously recorded walks retain priority until cleared manually.
+- Added markers enrich atlas/logistics evidence. The existing fixed hub and party network still governs dispatch. A mod-added settlement or DLC worldspace will not automatically get its own patrol or caravan. Persistent trading of DLC/mod items, arbitrary worldspace graphs and dynamic faction territory will follow the new identity foundation.
 
 ### Let caravans cut across gentle terrain
 
-Use the updated script with the clean 0.16.0 ZIP. The default keeps passing lanes and retries rejected ones. For example, road 8 is Jacobstown–Goodsprings. Each retry prints the measured reason for rejection and the route it tried. `attempts` in the JSON keeps those details.
+Use the updated script with the clean 0.17.0 ZIP. The default keeps passing lanes and retries rejected ones. For example, road 8 is Jacobstown–Goodsprings. Each retry prints the measured reason for rejection and the route it tried. `attempts` in the JSON keeps those details.
 
 To try the new road preference on **all ten** lanes while keeping the first build, run this separately.
 
 ```sh
-python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.16.0.zip --road-first --out road-test
+python3 mojave.py "/path/to/Data/FalloutNV.esm" --template ALife-FNV-0.17.0.zip --road-first --out road-test
 ```
 
 This gives road paint the strongest preference. A caravan can cross gentle dry ground to rejoin a road further along. The generator rejects off-road faces or transitions steeper than 25 degrees in this mode. That can exclude a lane the original mode accepted. Compare the two runs before installing. The estimated paint percentage measures how much of the navmesh path is on triangles whose centers sampled road textures. It cannot measure pavement built from placed objects, player traffic or actual encounter frequency.
@@ -204,7 +235,7 @@ Use `ALife_Talk` for the original road-information and single-unit purchase dial
 
 Set `custom_trade` off for the original activation behavior, or use `ALife_Talk` to open the dialogue rather than the Road Exchange.
 
-1. Keep a disposable save from before the meeting. Use `ALife_Status` to verify **0.16.0**.
+1. Keep a disposable save from before the meeting. Use `ALife_Status` to verify **0.17.0**.
 2. Stand outdoors in the Mojave on fairly level open ground. If a party is already present, check its number. Use `ALife_End` and let the game run for a second to clear it. Run `ALife_Meet 0` and close the console to bring in a stationary trader and escort. Each group gets one encounter per road leg. Choose another unused caravan with water if necessary.
 3. Activate the trader. **Trade opens dialogue** with purified water for 10 caps and stimpaks for 35. Buy water and compare your inventory, caps and `ALife_Track 0`. With a six-unit shipment, buying one leaves five for the destination. The direct sale should work even when status reports two aliases. An empty shipment can still sell medical supplies.
 4. Check `ALife_Status`. **carried** means the trader holds the shipment. **manifest** means the live reference is still unknown. **partial** means at least one stack could not be confirmed. Direct purchases work in all three modes. Try the native barter option separately on a civilian merchant. NCR supply deliberately uses only the custom trade ledger or direct dialogue. Eligible base-master stackables and caps are checkpointed, but goods outside that scope can still disappear when the encounter ends.
@@ -262,7 +293,7 @@ A moving alias may have left its original coordinates. Use the interaction key f
 
 ## Limits of this build
 
-- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.16.0 module, trade, Ranger and lifecycle tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
+- A player confirmed purchases, movement, loot and natural encounters in 0.3.0 and a delivery to Nash in 0.4.1. Other vendor associations depend on the load order. The 0.17.0 module, trade, Ranger and lifecycle tests use synthetic host data. Real navmesh, road object placement, bridges and NPC behavior still need a live test.
 - On roads without a survey or bake, map travel uses straight lines. A-Life attempts NPC placement at 9,216 units. Natural groups need safe ground, an available cell and enough approach distance. No placeholder is drawn while waiting unless diagnostic markers are enabled. Late arrivals try to start upstream. The encounter can be skipped if no suitable approach is available. Actual visibility depends on the engine, terrain and settings.
 - Water is strategic cargo. Stimpaks and caps belong to the persistent merchant stock. A fall in carried water reduces the shipment, including losses to theft or native barter. Depositing extra goods never increases the shipment. A dead trader delivers nothing.
 - Live native crossings do not have a fixed walking timeout; short diagnostic paths retain the older limits (75 seconds close, 240 seconds distant). Interaction pauses movement for about 12 seconds. Corpses retire after roughly two minutes outside combat, on departure, time jumps or dismissal. A killed trader loses the shipment. Leader losses have persistent party replacement timers; survivor injuries and individual escort deaths are not permanent across reloads or replacements.

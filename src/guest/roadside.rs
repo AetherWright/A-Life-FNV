@@ -32,8 +32,12 @@ fn message(e: nvforever_codemod::types::Error) -> String {
 }
 
 fn resolve(local: u32, expected: &str) -> Result<u32> {
-    let form = forms::resolve("FalloutNV.esm", local)
-        .map_err(|e| format!("FalloutNV.esm {local:08X} {}", e.message))?;
+    resolve_plugin("FalloutNV.esm", local, expected)
+}
+
+fn resolve_plugin(plugin: &str, local: u32, expected: &str) -> Result<u32> {
+    let form =
+        forms::resolve(plugin, local).map_err(|e| format!("{plugin} {local:08X} {}", e.message))?;
     if forms::form_type(form).map_err(message)? != expected {
         return Err(format!("Unexpected form type for {local:08X}"));
     }
@@ -254,7 +258,9 @@ fn spawn_cell(here: Vec3, current: u32, anchor: Vec3) -> Option<u32> {
             Ok(Value::Form(WASTELAND_NV))
         ) && spatial_query::sample_terrain_height(anchor.x, anchor.y).is_some_and(f32::is_finite)
         {
-            if let Ok(cell) = resolve(local, "CELL") {
+            if let Some(cell) = crate::routes::form_identity(survey::bake(), local)
+                .and_then(|(plugin, id)| resolve_plugin(plugin, id, "CELL").ok())
+            {
                 if cell != current {
                     return Some(cell);
                 }

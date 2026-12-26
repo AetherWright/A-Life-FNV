@@ -274,3 +274,28 @@ The AIDX v2 atlas appends a bounded logistics row per snapped marker: connected-
 - The authoritative bounded depot and shipment maps use semantic commodity keys with verified AFID local form IDs. Water scalar fields are legacy views, migrated/validated with the maps. Old saves seed new depot goods only once, not repeated shipments. Production profiles, per-commodity storage/hold capacities, surplus/demand hints, prices and limited strategic patrol provisions prepare future faction logistics. Actual ownership, capability/strength feedback and dynamic prices remain future work.
 - Physical freight is injected once on actor binding; observed decreases consume it, increases become personal stock; merchant checkpoint subtracts remaining shipment stacks so re-materialization cannot double them. Live hub arrival credits only verified removals, failed new loading is refunded; unavailable/failed initial physical binding records loss. Reserved issue stays distinct from trade, and civilian shop delivery remains water-only.
 - Native long-run conservation/save checks and synthetic Wasm host tests cover zero WorldSim quota, unreachable helpers, physical multi-good transfers, merchant rebind, and native hub arrival. Fresh local bake is optional if the earlier AFID catalog is present.
+
+
+## 0.17.0 — multiple master/plugin foundation
+
+Before extending the commodity BTreeMap or building faction warfare, the local
+baker now accepts an explicitly ordered sequence of ESM/ESP files. It translates
+each plugin's MAST indexes (including NVForever's out-of-range self-index case)
+before merging winning definitions. Removed markers, meshes, placements and
+items do not survive a deletion override. NAVM intermesh links and LAND/TXST
+texture references use the same namespace. Only WastelandNV is navigated in
+this release; separate worldspaces are inventoried for later independent maps.
+
+The optional ALP1 plugin table wraps the existing ALR2/AFID/AIDX/ARGR data.
+New exterior cell references resolve against their originating plugin name.
+Save ABI (party, hub, lane and existing vanilla stock keys) remains unchanged.
+The offline item registry includes plugin/local identities and winning source,
+so the next inventory migration can use durable keys rather than load indexes.
+The runtime checks plugin availability; complete load-order/hash validation
+requires a future host API or a fresh local bake.
+
+Next: persist a versioned `(plugin filename, local ID)` commodity key (with
+migration of legacy vanilla IDs), classify safe trade goods independently of
+faction issue equipment, generate supply and demand per settlement from the
+merged atlas, expand from fixed hubs to a dynamic graph, and add faction
+territory and reinforcement simulation without using distant WorldSim agents.

@@ -144,7 +144,49 @@ impl Trail {
     }
 }
 
+/// Bake-local IDs use a compact table, independent of the engine's load slots.
+pub fn plugin_table(bytes: &[u8]) -> Option<(Vec<&str>, &[u8])> {
+    let Some(mut data) = bytes.strip_prefix(b"ALP1") else {
+        return Some((vec!["FalloutNV.esm"], bytes));
+    };
+    let (&count, tail) = data.split_first()?;
+    if !(2..=254).contains(&count) {
+        return None;
+    }
+    data = tail;
+    let mut names = Vec::with_capacity(count as usize);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..count {
+        let (&len, body) = data.split_first()?;
+        let (raw, rest) = body.split_at_checked(len as usize)?;
+        let name = std::str::from_utf8(raw).ok()?;
+        if name.is_empty()
+            || name.contains(['/', '\\', '\0'])
+            || !seen.insert(name.to_ascii_lowercase())
+        {
+            return None;
+        }
+        names.push(name);
+        data = rest;
+    }
+    if !names[0].eq_ignore_ascii_case("FalloutNV.esm") || !data.starts_with(b"ALR2") {
+        return None;
+    }
+    Some((names, data))
+}
+
+pub(crate) fn valid_baked_id(id: u32, count: usize) -> bool {
+    id & 0xffffff != 0 && ((id >> 24) as usize) < count
+}
+
+pub fn form_identity(bytes: &[u8], id: u32) -> Option<(&str, u32)> {
+    let (names, _) = plugin_table(bytes)?;
+    valid_baked_id(id, names.len()).then_some(())?;
+    Some((names[(id >> 24) as usize], id & 0xffffff))
+}
+
 fn split_bake(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (_, bytes) = plugin_table(bytes)?;
     if let Some(v2) = bytes.strip_prefix(b"ALR2") {
         let (count, data) = v2.split_at_checked(4)?;
         let n = u32::from_le_bytes(count.try_into().ok()?) as usize;
@@ -170,7 +212,7 @@ pub fn grid_cell(bytes: &[u8], x: i16, y: i16) -> Option<u32> {
         })
         .ok()?;
     let id = u32::from_le_bytes(rows[i][4..].try_into().ok()?);
-    (1..=0x00ff_ffff).contains(&id).then_some(id)
+    form_identity(bytes, id).map(|_| id)
 }
 
 /// The longer mountain detour is allowed only for baked road 8.
@@ -277,7 +319,9 @@ pub fn ranger_trails(bytes: &[u8]) -> Option<[Option<Trail>; ROADS.len()]> {
         if id == 0 {
             continue;
         }
-        if id > 0xffffff || p.iter().any(|v| !v.is_finite() || v.abs() > 500000.) {
+        if form_identity(bytes, id).is_none()
+            || p.iter().any(|v| !v.is_finite() || v.abs() > 500000.)
+        {
             return None;
         }
         *anchor = Some(p);

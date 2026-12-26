@@ -188,3 +188,31 @@ fn ranger_extension_requires_exact_connected_anchors_and_no_trailing_data() {
     data.push(0);
     assert!(ranger_trails(&data).is_none());
 }
+
+#[test]
+fn merged_grid_uses_origin_plugin_not_runtime_slot() {
+    use alife_fnv::routes::{form_identity, grid_cell, plugin_table};
+    let mut bytes = b"ALP1\x03\x0dFalloutNV.esm\x09Other.esm\x07DLC.esmALR2".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    for (x, y, id) in [
+        (0i16, 0i16, 0x123u32),
+        (1, 1, 0x02000123),
+        (2, 2, 0x03000123),
+    ] {
+        bytes.extend(x.to_le_bytes());
+        bytes.extend(y.to_le_bytes());
+        bytes.extend(id.to_le_bytes());
+    }
+    assert_eq!(
+        plugin_table(&bytes).unwrap().0,
+        vec!["FalloutNV.esm", "Other.esm", "DLC.esm"]
+    );
+    let base = grid_cell(&bytes, 0, 0).unwrap();
+    let dlc = grid_cell(&bytes, 1, 1).unwrap();
+    assert_eq!(form_identity(&bytes, base), Some(("FalloutNV.esm", 0x123)));
+    assert_eq!(form_identity(&bytes, dlc), Some(("DLC.esm", 0x123)));
+    assert_eq!(grid_cell(&bytes, 2, 2), None);
+    assert_eq!(form_identity(&bytes, 0x02000000), None);
+    assert!(plugin_table(b"ALP1\x02\x0dFalloutNV.esm\x0dfalloutnv.ESMALR2").is_none());
+    assert!(plugin_table(b"ALP1\x02\x0dFalloutNV.esm\x05DLC").is_none());
+}

@@ -1,4 +1,4 @@
-"""Bake a local FalloutNV.esm into a marker graph and bidirectional travel lanes.
+"""Bake a local New Vegas plugin load order into a Mojave marker graph and travel lanes.
 Python 3.11+, standard library only. No Bethesda data is shipped with the mod.
 """
 
@@ -6,6 +6,7 @@ import argparse
 from collections import defaultdict
 from heapq import heappop, heappush
 import json
+import hashlib
 from math import ceil, dist, isfinite, floor, hypot, radians, tan
 from pathlib import Path
 import re
@@ -79,7 +80,7 @@ def catalog_forms(found):
     for slot, (role, tag, names, fixed) in enumerate(FORM_ROLES):
         options = []
         for name in names:
-            matches = [fid for fid, (t, edid) in found.items() if t == tag and edid == name]
+            matches = [fid for fid, (t, edid) in found.items() if fid <= 0xffffff and t == tag and edid == name]
             if len(matches) == 1:
                 options = matches
                 break
@@ -121,8 +122,57 @@ def fields(data):
         raise ValueError("orphan XXXX")
 
 
-def records(f, end, worlds, world=None, cell=None, depth=0):
-    """Walk groups by bounds. Persistent references need no XCLC of their own."""
+def plugin_order(paths):
+    """Read TES4 MAST slots in declared order, never use global raw FormIDs."""
+    paths = [Path(paths)] if isinstance(paths, (Path, str)) else list(map(Path, paths))
+    if not 1 <= len(paths) <= 254:
+        raise ValueError("expected 1–254 ordered New Vegas plugins")
+    names, indexes, maps = [], {}, []
+    for path in paths:
+        name = path.name
+        key = name.casefold()
+        if path.suffix.lower() not in (".esm", ".esp"):
+            raise ValueError(f"{name}: expected .esm or .esp")
+        if len(name.encode("utf8")) > 255 or key in indexes:
+            raise ValueError(f"duplicate or oversized plugin name: {name}")
+        with path.open("rb") as f:
+            header = f.read(24)
+            if len(header) != 24 or header[:4] != b"TES4":
+                raise ValueError(f"{name}: expected a New Vegas master/plugin")
+            size = u32(header[4:])
+            if size > MAX_RECORD or size > path.stat().st_size - 24:
+                raise ValueError(f"{name}: invalid TES4 header")
+            masters = [string(d) for t, d in fields(f.read(size)) if t == b"MAST"]
+        slots = []
+        for master in masters:
+            if master.casefold() not in indexes:
+                raise ValueError(f"{name}: master {master} must be supplied before this plugin")
+            slots.append(indexes[master.casefold()])
+        if len(set(slots)) != len(slots):
+            raise ValueError(f"{name}: duplicate MAST entries")
+        slots.append(len(names))
+        indexes[key] = len(names)
+        names.append(name)
+        maps.append(tuple(slots))
+    if len(paths) > 1 and names[0].casefold() != "falloutnv.esm":
+        raise ValueError("multi-plugin bakes must begin with FalloutNV.esm")
+    # A single standalone fixture/master keeps the historical base-ID format.
+    return paths, names, maps
+
+
+def canonical(raw, slots):
+    if raw == 0:
+        return 0
+    slot, local = raw >> 24, raw & 0xffffff
+    if not local:
+        raise ValueError(f"invalid plugin-local FormID {raw:08X}")
+    # NVForever follows the game: an index beyond the MAST list also
+    # denotes the originating plugin (e.g. GRA's 0x02000801).
+    return (slots[min(slot, len(slots)-1)] << 24) | local
+
+
+def records(f, end, slots, world=None, cell=None, depth=0, target=lambda: None):
+    """Walk bounded WRLD groups. Canonicalize only actual FormID fields."""
     if depth > 16:
         raise ValueError("excessive group depth")
     while f.tell() < end:
@@ -135,40 +185,35 @@ def records(f, end, worlds, world=None, cell=None, depth=0):
             stop = start + size
             if size < 24 or stop > end:
                 raise ValueError(f"bad group at {start}")
-            # For GRUP the flags and FormID bytes hold the label and group type.
-            if form == 0 and header[8:12] not in ({b"WRLD", b"LTEX", b"TXST"} | FORM_TAGS):
-                f.seek(stop)
-                continue
-            if form == 1 and flags not in worlds:
+            if form == 0 and header[8:12] not in ({b"WRLD", b"CELL", b"LTEX", b"TXST"} | FORM_TAGS):
                 f.seek(stop)
                 continue
             yield from records(
-                f,
-                stop,
-                worlds,
-                flags if form == 1 else world,
-                flags if form in (6, 8, 9, 10) else cell,
-                depth + 1,
+                f, stop, slots,
+                canonical(flags, slots) if form == 1 else world,
+                canonical(flags, slots) if form in (6, 8, 9, 10) else cell,
+                depth + 1, target,
             )
             continue
         stop = start + 24 + size
         if stop > end:
             raise ValueError(f"record crosses group at {start}")
-        if flags & 0x20 or tag not in ({
-            b"TES4",
-            b"WRLD",
-            b"LTEX",
-            b"TXST",
-            b"CELL",
-            b"REFR",
-            b"ACHR",
-            b"NAVM",
-            b"LAND",
+        if tag not in ({
+            b"WRLD", b"LTEX", b"TXST", b"CELL", b"REFR", b"ACHR", b"NAVM", b"LAND",
         } | FORM_TAGS):
             f.seek(stop)
             continue
-        if tag == b"ACRE" and form not in (0xE601E, 0xE5CD1):
+        fid = canonical(form, slots)
+        if tag == b"ACRE" and fid not in (0xE601E, 0xE5CD1):
             f.seek(stop)
+            continue
+        # Other worldspaces/interiors are inventoried, not navigated.
+        # Still yield identity tombstones for references moved out of the
+        # Mojave, but avoid decompressing their geometry and placements.
+        if flags & 0x20 or (tag in (b"CELL",b"LAND",b"NAVM",b"ACHR",b"REFR")
+                and (world is None or world != target())):
+            f.seek(stop)
+            yield tag, fid, flags, world, cell, []
             continue
         if size > MAX_RECORD:
             raise ValueError("oversized record")
@@ -181,106 +226,141 @@ def records(f, end, worlds, world=None, cell=None, depth=0):
             data = stream.decompress(data[4:], expected + 1)
             if len(data) != expected or not stream.eof or stream.unused_data:
                 raise ValueError(f"bad compression at {start}")
+        # Ordinary references needn't be decoded. An override that loses
+        # marker/door metadata still acts as a tombstone for old facts.
         if tag == b"REFR" and b"XMRK" not in data and b"XTEL" not in data:
+            yield tag, fid, flags, world, cell, []
             continue
-        yield tag, form, flags, world, cell, list(fields(data))
+        yield tag, fid, flags, world, cell, list(fields(data))
 
 
-def load(path, found=None, evidence=None):
-    worlds, cells, textures, sets, layers, meshes, markers = (
-        set(),
-        {},
-        {},
-        {},
-        {},
-        {},
-        {},
-    )
-    with path.open("rb") as f:
-        if f.read(4) != b"TES4":
-            raise ValueError("expected a New Vegas master")
-        f.seek(0)
-        for tag, fid, flags, world, cell, subs in records(
-            f, path.stat().st_size, worlds
-        ):
-            s = dict(subs)
-            name = string(s.get(b"EDID", b""))
-            if tag == b"TES4" and b"MAST" in s:
-                raise ValueError("use the standalone FalloutNV.esm, not an override")
-            if tag == b"WRLD" and name.casefold() == "wastelandnv":
-                worlds.add(fid)
-            elif tag in FORM_TAGS:
-                if found is not None and 0 < fid <= 0xFFFFFF:
-                    found[fid] = (tag, name.casefold())
-                if evidence is not None and tag == b"NPC_":
-                    # Only record explicitly listed membership. Templates,
-                    # scripts, hidden refs, and current allegiance are not inferred.
-                    evidence["npc_factions"][fid] = {u32(d) for t,d in subs
-                        if t == b"SNAM" and len(d) >= 5 and d[4] < 128}
-            elif tag == b"TXST":
-                sets[fid] = name + " " + string(s.get(b"TX00", b""))
-            elif tag == b"LTEX":
-                textures[fid] = name, u32(s.get(b"TNAM", bytes(4)))
-            elif world not in worlds:
-                continue
-            elif tag == b"CELL":
-                cells[fid] = unpack_from("<ii", s[b"XCLC"]) if b"XCLC" in s else None
-            elif tag == b"REFR" and b"XMRK" in s and cell is not None:
-                marker = dict(
-                    subs[next(i for i, v in enumerate(subs) if v[0] == b"XMRK") + 1 :]
-                )
-                label = string(marker.get(b"FULL", b"")).strip()
-                if (
-                    not label
-                    or not marker.get(b"TNAM")
-                    or len(s.get(b"DATA", b"")) < 12
-                ):
+def load(path, found=None, evidence=None, manifest=None):
+    paths, names, maps = plugin_order(path)
+    worlds, cells, textures, sets, lands, meshes, markers, placements = ({}
+        for _ in range(8))
+    target = None
+    sources = {}
+    for path, slots in zip(paths, maps):
+        count = 0
+        seen = set()
+        def remap(raw):
+            return canonical(raw, slots)
+        def ref(data):
+            return remap(u32(data))
+        def ref_field(data):
+            return pack("<I", ref(data)) + data[4:]
+        with path.open("rb") as f:
+            for tag, fid, flags, world, cell, subs in records(f, path.stat().st_size, slots, target=lambda: target):
+                # Match the host: the first definition in a plugin wins
+                # over duplicate definitions within that same file.
+                if (tag, fid) in seen:
                     continue
-                xyz = unpack_from("<fff", s[b"DATA"])
-                icon = marker[b"TNAM"][0]
-                if all(isfinite(x) and abs(x) <= 500000 for x in xyz):
-                    markers[fid] = dict(
-                        name=label,
-                        editor=name,
-                        cell=cell,
-                        xyz=xyz,
-                        type=icon,
-                        icon=ICONS[icon] if icon < len(ICONS) else "unknown",
-                        disabled=bool(flags & 0x800),
-                    )
-            elif tag in (b"ACHR", b"REFR") and evidence is not None:
-                # Exterior placed actor or linked door only; never count
-                # initially disabled/enable-parent controlled placements.
-                if (cell is not None and not flags & 0x800 and b"XESP" not in s
-                        and len(s.get(b"NAME", b"")) == 4 and len(s.get(b"DATA", b"")) >= 12):
-                    xyz = unpack_from("<fff", s[b"DATA"])
-                    if all(isfinite(v) and abs(v) <= 500000 for v in xyz):
-                        destination = s.get(b"XTEL", b"")
-                        if tag == b"ACHR" or (len(destination) >= 4 and u32(destination)):
-                            evidence["placements"].append((fid,tag,u32(s[b"NAME"]),xyz))
-            elif tag == b"LAND":
-                layers[cell] = [
-                    (t, b) for t, b in subs if t in (b"BTXT", b"ATXT", b"VTXT")
-                ]
-            elif tag == b"NAVM" and not flags & 0x800:
-                parent, nv, nt, ne, _, _ = unpack_from("<6I", s[b"DATA"])
-                arrays = tuple(
-                    b"".join(d for t, d in subs if t == k)
-                    for k in (b"NVVX", b"NVTR", b"NVEX")
-                )
-                if parent != cell or tuple(map(len, arrays)) != (
-                    12 * nv,
-                    16 * nt,
-                    10 * ne,
-                ):
-                    raise ValueError(f"NAVM {fid:08X} count or parent mismatch")
-                meshes[fid] = (cell, *arrays)
-    if len(worlds) != 1 or not meshes:
-        raise ValueError("no unique WastelandNV exterior with NAVM data")
-    roads = {
-        i for i, (n, t) in textures.items() if ROAD.search(n + " " + sets.get(t, ""))
-    }
-    marks = {i: m for i, m in markers.items() if m["cell"] in cells}
+                seen.add((tag, fid))
+                count += 1
+                deleted = bool(flags & 0x20)
+                disabled = bool(flags & 0x800)
+                s = dict(subs)
+                name = string(s.get(b"EDID", b""))
+                if tag == b"WRLD":
+                    if deleted:
+                        worlds.pop(fid, None)
+                    else:
+                        worlds[fid] = name
+                        if target is None and fid <= 0xffffff and name.casefold() == "wastelandnv":
+                            target = fid
+                elif tag in FORM_TAGS:
+                    if found is not None:
+                        found.pop(fid, None)
+                        sources.pop(fid, None)
+                        if not deleted:
+                            found[fid] = (tag, name.casefold())
+                            sources[fid] = path.name
+                    if evidence is not None and tag == b"NPC_":
+                        evidence["npc_factions"].pop(fid, None)
+                        if not deleted:
+                            # Only explicit membership, not runtime allegiance.
+                            evidence["npc_factions"][fid] = {ref(d) for t,d in subs
+                                if t == b"SNAM" and len(d) >= 5 and d[4] < 128}
+                elif tag == b"TXST":
+                    sets.pop(fid, None)
+                    if not deleted:
+                        sets[fid] = name + " " + string(s.get(b"TX00", b""))
+                elif tag == b"LTEX":
+                    textures.pop(fid, None)
+                    if not deleted:
+                        textures[fid] = name, ref(s.get(b"TNAM", bytes(4)))
+                elif tag == b"CELL":
+                    cells.pop(fid, None)
+                    if not deleted and world == target and world is not None:
+                        cells[fid] = unpack_from("<ii", s[b"XCLC"]) if b"XCLC" in s else None
+                elif tag in (b"ACHR", b"REFR"):
+                    markers.pop(fid, None)
+                    placements.pop(fid, None)
+                    if deleted or world != target or world is None or cell is None:
+                        continue
+                    if tag == b"REFR" and b"XMRK" in s:
+                        marker = dict(subs[next(i for i, v in enumerate(subs) if v[0] == b"XMRK")+1:])
+                        label = string(marker.get(b"FULL", b"")).strip()
+                        if label and marker.get(b"TNAM") and len(s.get(b"DATA", b"")) >= 12:
+                            xyz = unpack_from("<fff", s[b"DATA"])
+                            icon = marker[b"TNAM"][0]
+                            if all(isfinite(x) and abs(x) <= 500000 for x in xyz):
+                                markers[fid] = dict(name=label, editor=name, cell=cell, xyz=xyz,
+                                    type=icon, icon=ICONS[icon] if icon < len(ICONS) else "unknown",
+                                    disabled=disabled or b"XESP" in s, winner=path.name)
+                    elif evidence is not None and not disabled and b"XESP" not in s:
+                        if len(s.get(b"NAME", b"")) == 4 and len(s.get(b"DATA", b"")) >= 12:
+                            xyz = unpack_from("<fff", s[b"DATA"])
+                            destination = s.get(b"XTEL", b"")
+                            if all(isfinite(v) and abs(v) <= 500000 for v in xyz) and (
+                                tag == b"ACHR" or (len(destination) >= 4 and ref(destination))
+                            ):
+                                placements[fid] = (cell, tag, ref(s[b"NAME"]), xyz)
+                elif tag == b"LAND":
+                    lands.pop(fid, None)
+                    if not deleted and world == target and world is not None:
+                        lands[fid] = (cell, [(t, ref_field(d) if t != b"VTXT" else d)
+                            for t,d in subs if t in (b"BTXT", b"ATXT", b"VTXT")])
+                elif tag == b"NAVM":
+                    meshes.pop(fid, None)
+                    if deleted or disabled or world != target or world is None:
+                        continue
+                    parent, nv, nt, ne, _, _ = unpack_from("<6I", s[b"DATA"])
+                    arrays = tuple(b"".join(d for t,d in subs if t == k)
+                        for k in (b"NVVX", b"NVTR", b"NVEX"))
+                    if remap(parent) != cell or tuple(map(len, arrays)) != (
+                        12 * nv, 16 * nt, 10 * ne,
+                    ):
+                        raise ValueError(f"{path.name}: NAVM {fid:08X} count or parent mismatch")
+                    # Only external mesh links hold a FormID. Triangle and
+                    # vertex indexes are not FormIDs and must stay unchanged.
+                    links = b"".join(pack("<IIH", kind, remap(link) if kind == 0 else link, edge)
+                        for kind,link,edge in iter_unpack("<IIH", arrays[2]))
+                    meshes[fid] = (cell, arrays[0], arrays[1], links)
+        if manifest is not None:
+            with path.open("rb") as f:
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
+            manifest.setdefault("plugins", []).append(dict(name=path.name,
+                masters=[names[i] for i in slots[:-1]], records=count,
+                sha256=digest, size=path.stat().st_size))
+    if target is None or target not in worlds or not meshes:
+        raise ValueError("no WastelandNV exterior with NAVM data after overrides")
+    roads = {i for i,(n,t) in textures.items() if ROAD.search(n + " " + sets.get(t, ""))}
+    # Last LAND for each live cell, and no dangling geometry for removed cells.
+    layers = {cell: parts for cell,parts in lands.values() if cell in cells}
+    meshes = {fid: parts for fid,parts in meshes.items() if parts[0] in cells}
+    marks = {i: m for i,m in markers.items() if m["cell"] in cells}
+    if evidence is not None:
+        evidence["placements"] = [(fid,tag,base,xyz) for fid,(cell,tag,base,xyz)
+            in placements.items() if cell in cells]
+    if manifest is not None:
+        manifest["worldspaces"] = [{"id": fid, "editor": name, "baked": fid == target}
+            for fid,name in sorted(worlds.items())]
+        if found is not None:
+            manifest["item_catalog"] = [dict(id=fid, plugin=names[fid >> 24],
+                local_id=fid & 0xffffff, winner=sources[fid], type=tag.decode("ascii"),
+                editor=edid) for fid,(tag,edid) in sorted(found.items())
+                if tag in ITEM_TAGS or tag in (b"WEAP",b"ARMO")]
     return cells, layers, roads, meshes, marks
 
 
@@ -605,7 +685,8 @@ def center(hub):
 def bake(path, road_first=False):
     forms = {}
     evidence = dict(npc_factions={}, placements=[])
-    cells, layers, roads, meshes, marks = load(path, forms, evidence)
+    manifest = {}
+    cells, layers, roads, meshes, marks = load(path, forms, evidence, manifest)
     catalog = catalog_forms(forms)
     net = Network(cells, layers, roads, meshes)
     if not net.points or not marks:
@@ -676,6 +757,8 @@ def bake(path, road_first=False):
             index[xy] = cell if xy not in index else None
     grids = sorted((x, y, fid) for (x, y), fid in index.items() if fid)
     stats = dict(
+        plugins=len(manifest["plugins"]),
+        worldspaces=len(manifest["worldspaces"]),
         indexed_cells=len(grids),
         cells=len(cells),
         meshes=len(meshes),
@@ -701,6 +784,7 @@ def bake(path, road_first=False):
                  ranger_lanes=len(ranger["lanes"]))
     return dict(
         version=2,
+        **manifest,
         grids=grids,
         forms=catalog,
         world="WastelandNV",
@@ -865,7 +949,7 @@ def atlas(marks, snaps, edges, hubs, lanes, attempts, forms, evidence=None, cata
     for i,line in lanes.items():
         profiles[i] = path_profile(line)
         profiles[i]["paint"] = max(0,min(100,round(attempts[i][-1].get("paint_pct",0))))
-    # Stable local IDs only; live flag/price checks remain authoritative.
+    # Bake-scoped IDs include the origin plugin; the live market still uses vanilla local IDs.
     items = [(fid,ITEM_TAGS[tag]) for fid,(tag,_) in sorted(forms.items()) if tag in ITEM_TAGS]
     if len(items) > 8192:
         raise ValueError("atlas exceeds 8192 item IDs")
@@ -992,6 +1076,67 @@ def binary(lanes):
     return data
 
 
+def plugin_header(names):
+    """Bake-local namespace. Byte indexes are never game runtime slots."""
+    if len(names) <= 1:
+        return b""
+    if not 2 <= len(names) <= 254 or names[0].casefold() != "falloutnv.esm":
+        raise ValueError("invalid plugin table")
+    if len({n.casefold() for n in names}) != len(names):
+        raise ValueError("duplicate plugin name")
+    encoded = [n.encode("utf8") for n in names]
+    if any(not 1 <= len(n) <= 255 or b"/" in n or b"\\" in n or b"\0" in n for n in encoded):
+        raise ValueError("invalid plugin name")
+    return b"ALP1" + bytes([len(names)]) + b"".join(bytes([len(n)])+n for n in encoded)
+
+
+def split_plugins(data):
+    if not data.startswith(b"ALP1"):
+        return ["FalloutNV.esm"], data
+    if len(data) < 5 or not 2 <= data[4] <= 254:
+        raise ValueError("invalid plugin table")
+    pos, names = 5, []
+    for _ in range(data[4]):
+        if pos >= len(data) or not data[pos] or pos+1+data[pos] > len(data):
+            raise ValueError("truncated plugin table")
+        end = pos+1+data[pos]
+        names.append(data[pos+1:end].decode("utf8"))
+        pos = end
+    if plugin_header(names) != data[:pos] or not data[pos:].startswith(b"ALR2"):
+        raise ValueError("invalid plugin table or missing ALR2 body")
+    return names, data[pos:]
+
+
+def load_order_file(base, file, data_dir=None):
+    """An explicit ordered plugins.txt/loadorder.txt; no guessing active mods."""
+    root = data_dir or base.parent
+    try:
+        lines = file.read_text(encoding="utf-8-sig").splitlines()
+    except UnicodeDecodeError:
+        lines = file.read_text(encoding="cp1252").splitlines()
+    lines = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith(("#", ";"))]
+    starred = any(line.startswith("*") for line in lines)
+    names = [line.removeprefix("*").strip() for line in lines if not starred or line.startswith("*")]
+    available = defaultdict(list)
+    for p in root.iterdir():
+        if p.is_file() and p.suffix.lower() in (".esm", ".esp"):
+            available[p.name.casefold()].append(p)
+    paths = []
+    for name in names:
+        if name.casefold() == base.name.casefold():
+            if paths:
+                raise ValueError("FalloutNV.esm must be first in the load order")
+            paths.append(base)
+            continue
+        matches = available[name.casefold()]
+        if len(matches) != 1:
+            raise ValueError(f"{name}: expected exactly one plugin in {root}")
+        paths.append(matches[0])
+    if not paths or paths[0] != base:
+        paths.insert(0, base)
+    return paths
+
+
 def payload(graph):
     grids = graph["grids"]
     if len(grids) > 8192:
@@ -999,7 +1144,8 @@ def payload(graph):
     catalog = graph.get("forms", {})
     trailer = (b"AFID" + bytes([len(catalog)]) + b"".join(pack("<BI", int(slot), row["id"]) for slot, row in sorted(catalog.items()))) if catalog else b""
     return (
-        b"ALR2"
+        plugin_header([p["name"] for p in graph.get("plugins", [])])
+        + b"ALR2"
         + pack("<I", len(grids))
         + b"".join(pack("<hhI", *row) for row in grids)
         + binary(graph["lanes"]) + trailer + (atlas_payload(graph["atlas"]) if "atlas" in graph else b"")
@@ -1007,7 +1153,7 @@ def payload(graph):
     )
 
 
-CAPACITY = 184344 + 8 + 8192 * 8 + 128 + 163840 + 204800
+CAPACITY = 184344 + 8 + 8192 * 8 + 128 + 163840 + 204800 + 65536
 SLOT = b"ALIFE-ROADS-V2!!" + bytes([254]) * (4 + CAPACITY)
 
 
@@ -1022,7 +1168,7 @@ def personalize(template, dest, lanes):
         for file in ("codemod.toml", "mod.wasm")
     ]
     names.append("NVForever/CodeMods/alife-fnv/config.toml")
-    if not lanes or len(lanes) > CAPACITY or not lanes.startswith(b"ALR2"):
+    if not lanes or len(lanes) > CAPACITY or not split_plugins(lanes)[1].startswith(b"ALR2"):
         raise ValueError("invalid route data")
     with zipfile.ZipFile(template) as src:
         if sorted(src.namelist()) != sorted(names) or any(
@@ -1032,8 +1178,8 @@ def personalize(template, dest, lanes):
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.16.0":
-            raise ValueError("use the original 0.16.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.17.0":
+            raise ValueError("use the original 0.17.0 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -1055,6 +1201,13 @@ def personalize(template, dest, lanes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("esm", type=Path, nargs="?")
+    order = parser.add_mutually_exclusive_group()
+    order.add_argument("--plugin", type=Path, action="append", default=[],
+        help="append an active ESM/ESP in actual load order (repeatable)")
+    order.add_argument("--load-order", type=Path,
+        help="ordered plugins.txt or loadorder.txt; star-prefixed lists select active entries")
+    parser.add_argument("--data-dir", type=Path,
+        help="plugin directory for --load-order (defaults to the base master's directory)")
     parser.add_argument("--reuse-roads", type=Path, help="reuse a compatible ALR2 roads.bin (0.8.0 or newer) with a new template")
     parser.add_argument("--out", type=Path, default=Path("generated"))
     parser.add_argument(
@@ -1066,18 +1219,22 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.16.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.17.0 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
     )
     args = parser.parse_args()
     if args.reuse_roads:
-        if args.esm or args.road_first or not args.template:
+        if args.esm or args.road_first or args.plugin or args.load_order or args.data_dir or not args.template:
             parser.error("--reuse-roads requires --template and cannot be combined with an ESM or --road-first")
         if args.reuse_roads.stat().st_size > CAPACITY:
             parser.error("road file exceeds ALR2 capacity")
-        data = args.reuse_roads.read_bytes()
+        original = args.reuse_roads.read_bytes()
+        try:
+            names, data = split_plugins(original)
+        except ValueError as error:
+            parser.error(str(error))
         if not data.startswith(b"ALR2") or len(data) < 12:
             parser.error("expected an ALR2 road file from 0.8.0 or newer")
         cells = u32(data[4:8])
@@ -1112,14 +1269,24 @@ def main():
         if cursor > len(data) or not count:
             parser.error("invalid or empty lane data")
         args.out.mkdir(exist_ok=True, parents=True)
-        output = args.out / "ALife-FNV-0.16.0-local.zip"
-        personalize(args.template, output, data)
+        output = args.out / "ALife-FNV-0.17.0-local.zip"
+        personalize(args.template, output, original)
+        print("Baked plugin order", names, flush=True)
         print(f"Reused {count} baked lanes and {cells} indexed cells from {args.reuse_roads}")
         print(output)
         return
     if not args.esm:
         parser.error("provide FalloutNV.esm or --reuse-roads")
-    graph = bake(args.esm, args.road_first)
+    if args.data_dir and not args.load_order:
+        parser.error("--data-dir requires --load-order")
+    try:
+        paths = (load_order_file(args.esm, args.load_order, args.data_dir) if args.load_order
+                 else [args.esm, *args.plugin])
+        graph = bake(paths, args.road_first)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
+    print("Baked plugin order", [p["name"] for p in graph["plugins"]], flush=True)
+    print("Worldspaces indexed (Mojave routes only)", len(graph["worldspaces"]), flush=True)
     args.out.mkdir(exist_ok=True, parents=True)
     (args.out / "mojave.json").write_text(
         json.dumps(graph, ensure_ascii=False), encoding="utf-8"
@@ -1153,7 +1320,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.16.0-local.zip"
+            output = args.out / "ALife-FNV-0.17.0-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return
