@@ -11,6 +11,7 @@ pub(super) struct Settings {
     pub hub_steps: u64,
     pub replacement_steps: u64,
     pub notice: bool,
+    pub regional: bool,
 }
 
 impl Settings {
@@ -26,6 +27,7 @@ impl Settings {
         hub_steps: 6,
         replacement_steps: 144,
         notice: true,
+        regional: !cfg!(feature = "debug-proxies"),
     };
 
     fn read() -> Self {
@@ -46,6 +48,7 @@ impl Settings {
                 .clamp(1, 72) as u64
                 * 6,
             notice: config::get_bool("missing_map_notice").unwrap_or(d.notice),
+            regional: config::get_bool("regional_simulation").unwrap_or(d.regional),
         }
     }
 }

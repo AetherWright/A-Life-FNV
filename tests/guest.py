@@ -62,6 +62,9 @@ def update(handle, pos, route, speed, payload, owner=CORE):
 
 
 def script(name, params, result):
+    if name=="ALife_Regional": return 24
+    if name=="ALife_RegionalTraffic": return 25
+    if name=="ALife_Worlds": return 26
     if name=="ALife_Logistics": return 23
     if name=="ALife_Atlas": return 22
     if name=="ALife_Approach":
@@ -156,6 +159,16 @@ if "--multi" in sys.argv or "--missing-plugin" in sys.argv:
         return local
     calls["resolve"] = plugin_resolve
 
+# A large regional bake with protected and candidate worldspaces. The mock
+# player moves among DLC maps, but none has an eligible native spawn window.
+regional_world = 0x01000011
+if "--regional" in sys.argv:
+    def regional_call(name, ref, args):
+        if name=="GetParentWorldspace" and ref==20:
+            return Variant("form",regional_world)
+        return road.call(name,ref,args)
+    calls["call"]=regional_call
+
 config = Config()
 config.consume_fuel = True
 engine = Engine(config)
@@ -222,6 +235,49 @@ if split:
     ]:
         result = workers[PATROLS]("on-interop-call", caller, "traffic_v1", body)
         assert result.code == reason
+
+if "--regional" in sys.argv:
+    ctx=record(calling_ref=None,self_ref=None,unit="console")
+    def cmd(n,arg=None):
+        return invoke("call-function",n,[] if arg is None else [Variant("int",arg)],ctx).payload
+    def tick(n=1):
+        for _ in range(n):event("tick",0.5)
+    def state():return json.loads(saved["mojave"])
+    limit=0
+    unreachable.update([PATROLS,RAIDERS])
+    road.mojave=False
+    event("new-game");tick(2)
+    report=cmd(24)
+    assert "96 sites" in report,report
+    assert "7 strategic commodities" in cmd(23),cmd(23)
+    assert "2 protected" in cmd(26) and "1 candidates" in cmd(26),cmd(26)
+    assert "protected" in cmd(26,1),cmd(26,1)
+    assert "Zion example 3" in cmd(26,2) and "candidate" in cmd(26,2),cmd(26,2)
+    initial=state()["regional"]
+    assert len(initial["stocks"])==94
+    for day,world in [(1,0x01000011),(2,0x03000011),(3,0x02000011)]:
+        regional_world=world
+        days=float(day)
+        tick(26)
+        assert not road.actors and not agents and not rpc_calls and not road.writes
+        assert state()["cursor"]==day*144
+    report=cmd(24)
+    old=state()["regional"]
+    assert old["stats"]["delivered"]>0 and old["stats"]["patrols"]>0,report
+    assert old!=initial and len(old["freight"])<=16 and len(old["patrols"])<=8
+    event("before-save"); event("game-loaded"); tick(2)
+    assert old==state()["regional"],"region changed on reload"
+    settings_values["regional_simulation"]=False
+    invoke("on-config-changed","regional_simulation")
+    days=4.0; tick(26)
+    assert "paused" in cmd(24) and old==state()["regional"]
+    settings_values["regional_simulation"]=True
+    invoke("on-config-changed","regional_simulation")
+    days=5.0; tick(26)
+    assert "Regional on" in cmd(24) and old!=state()["regional"]
+    assert not agents and not road.actors and not rpc_calls
+    print(f"96 sites, 512 graph nodes, protected DLC isolation, zero WorldSim quota, regional delivery/patrol/reload/pause: {cmd(24)}. Peak fuel = {max(fuel):,}")
+    sys.exit(0)
 
 if "--multi" in sys.argv or "--missing-plugin" in sys.argv:
     import math
@@ -383,7 +439,7 @@ if "--rangers" in sys.argv:
         return invoke("call-function",n,[] if arg is None else [Variant("int",arg)],ctx).payload
     def tick(n=1):
         for _ in range(n): event("tick",0.5)
-    event("new-game"); tick()
+    event("new-game"); tick(2)
     assert "16/16 virtual parties" in cmd(7),cmd(7)
     assert "Patrols 7 virtual" in cmd(19),cmd(19)
     assert "NCR Veteran Ranger patrol" in cmd(8,15) and "Camp Golf" in cmd(8,15)
@@ -411,7 +467,7 @@ if "--rangers" in sys.argv:
     event("death",record(actor=leader,killer=20)); tick()
     assert "replacement due" in cmd(8,15),cmd(8,15)
     event("before-save"); event("game-loaded")
-    road.mojave=False; tick()
+    road.mojave=False; tick(2)
     assert "replacement due" in cmd(8,15)
     assert not road.actors and not agents
     print(f"Ranger station projection, 1+3 clone/equipment, replacement and reload passed. Peak shared fuel = {max(fuel):,}")

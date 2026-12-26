@@ -180,7 +180,7 @@ class Graph(unittest.TestCase):
 
     def test_logistics(self):
         a = self.graph(fixture(evidence=True))["atlas"]
-        self.assertEqual(a["version"],2)
+        self.assertEqual(a["version"],3)
         data=a["logistics"]["nodes"]
         self.assertEqual(data[0]["evidence"]["ncr"],[0x902])
         self.assertEqual(data[0]["evidence"]["doors"],[0x905])
@@ -352,7 +352,7 @@ class Graph(unittest.TestCase):
             with zipfile.ZipFile(src, "w") as out:
                 for name in ("alife-fnv", "alife-patrols", "alife-raiders"):
                     root = "NVForever/CodeMods/" + name + "/"
-                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.17.0"')
+                    out.writestr(root + "codemod.toml", f'id="{name}"\nversion="0.18.0"')
                     out.writestr(root + "mod.wasm", b"prefix" + m.SLOT + b"end")
             with zipfile.ZipFile(src, "a") as out:
                 out.writestr("NVForever/CodeMods/alife-fnv/config.toml", "[debug_markers]\ntype=\"bool\"\ndefault=false")
@@ -428,6 +428,9 @@ class Graph(unittest.TestCase):
             self.assertIn(1,g["lanes"])
             self.assertIn((-18,-20,0x02000804),g["grids"])
             self.assertIn((0x02000801,1),g["atlas"]["items"])
+            self.assertTrue(any(n["id"]==0x02000803 for n in g["atlas"]["nodes"]))
+            self.assertTrue(any(n["id"]==0x02000803 and g["atlas"]["region"]["nodes"][i]["kind"]>0
+                for i,n in enumerate(g["atlas"]["nodes"])))
             blob=m.payload(g)
             names,body=m.split_plugins(blob)
             self.assertEqual(names,[p.name for p in paths])
@@ -449,6 +452,70 @@ class Graph(unittest.TestCase):
             order.write_text("Missing.esm\n")
             with self.assertRaisesRegex(ValueError,"exactly one"):
                 m.load_order_file(base,order)
+
+    def test_world_policy_and_zion_faction_evidence(self):
+        def header(*names):
+            return rec(b"TES4",0,b"".join(sub(b"MAST",n.encode()+b"\0") for n in names))
+        def npc(fid,faction):
+            return rec(b"NPC_",fid,sub(b"EDID",b"MockActor\0")+sub(b"SNAM",pack("<IB3x",faction,0)))
+        def actor(fid,base,flags=0,extra=b""):
+            return rec(b"ACHR",fid,sub(b"NAME",pack("<I",base))+sub(b"DATA",pack("<6f",100,100,8376,0,0,0))+extra,flags)
+        def world(fid,edid,cell,actors):
+            return group(b"WRLD",0,rec(b"WRLD",fid,sub(b"EDID",edid+b"\0"))+
+                         group(fid,1,rec(b"CELL",cell,b"")+group(cell,6,group(cell,8,actors))))
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            base,dm,hh,lr,patch=[root/n for n in ("FalloutNV.esm","DeadMoney.esm","HonestHearts.esm","LonesomeRoad.esm","Patch.esp")]
+            base.write_bytes(fixture(evidence=True))
+            dm.write_bytes(header(base.name)+world(0x01000011,b"Sierra",0x01000012,actor(0x01000013,0x901)))
+            lr.write_bytes(header(base.name)+world(0x01000011,b"Divide",0x01000012,actor(0x01000013,0x901)))
+            hh.write_bytes(header(base.name)+
+                group(b"FACT",0,rec(b"FACT",0x01000800,sub(b"EDID",b"LocalTribe\0")+sub(b"FULL",b"Local tribe\0")))+
+                group(b"NPC_",0,npc(0x01000801,0x01000800))+
+                world(0x01000011,b"Zion",0x01000012,
+                    actor(0x01000013,0x01000801)+actor(0x01000014,0x01000801)+actor(0x01000015,0x901)+
+                    actor(0x01000016,0x01000801,0x800)+actor(0x01000017,0x01000801,extra=sub(b"XESP",pack("<II",1,0)))))
+            # Renaming a protected worldspace through a patch must not opt it in.
+            patch.write_bytes(header(base.name,dm.name,hh.name)+group(b"WRLD",0,
+                 rec(b"WRLD",0x01000011,sub(b"EDID",b"OtherName\0")))+
+                 group(b"WRLD",0,group(0x02000011,1,group(0x02000012,6,actor(0x02000014,0x02000801,0x20)))))
+            g=m.bake([base,dm,hh,lr,patch])
+            region=g["atlas"]["region"]
+            worlds={w["editor"]:w for w in region["worlds"]}
+            self.assertEqual(worlds["OtherName"]["policy"],0)
+            self.assertEqual(worlds["Divide"]["policy"],0)
+            self.assertFalse(worlds["OtherName"]["factions"])
+            self.assertFalse(worlds["Divide"]["factions"])
+            self.assertEqual(worlds["Zion"]["policy"],2)
+            self.assertEqual(dict(worlds["Zion"]["factions"]),{0x02000800:1,0xA46E7:1})
+            zion=[r for r in g["faction_registry"] if r["world"]==0x02000011]
+            self.assertEqual({r["plugin"] for r in zion},{"FalloutNV.esm","HonestHearts.esm"})
+            local=next(r for r in zion if r["plugin"]=="HonestHearts.esm")
+            self.assertEqual(local["bases"][0]["local_id"],0x801)
+            self.assertEqual(local["bases"][0]["sightings"],1)
+            self.assertFalse(any(r["world"] in (0x01000011,0x03000011) for r in g["faction_registry"]))
+            self.assertEqual(worlds["WastelandNV"]["policy"],1)
+            self.assertEqual(dict(worlds["WastelandNV"]["factions"]),{0xA46E7:1})
+            self.assertFalse(any(n["id"]>>24 for n in g["atlas"]["nodes"]))
+            self.assertIn(b"AIDX",m.payload(g))
+
+    def test_region_routes_are_verified_graph_paths_and_quarry_gate(self):
+        g=self.graph(fixture(evidence=True))
+        a=g["atlas"]; r=a["region"]
+        self.assertEqual(a["version"],3)
+        self.assertGreater(len(r["links"]),0)
+        self.assertEqual(sum(n["kind"]==3 for n in r["nodes"]),2)
+        edges={(a,b):d for a,b,d in a["edges"]}
+        for link in r["links"]:
+            self.assertEqual(link["path"][0],link["a"])
+            self.assertEqual(link["path"][-1],link["b"])
+            self.assertEqual(sum(edges[tuple(sorted((u,v)))] for u,v in zip(link["path"],link["path"][1:])),link["length"])
+        # Quarry policy uses real edge geometry even if the marker wasn't
+        # snapped to a usable triangle itself.
+        evidence=dict(faction_names={})
+        g["nodes"][0x999]=dict(name="Quarry Junction",disabled=False,xyz=g["edges"][0]["path"][0])
+        r2=m.regional_atlas(a,g["edges"],g["nodes"],g["ranger"],g["worldspaces"],evidence,g["forms"])
+        self.assertTrue(any(link["quarry"] for link in r2["links"]))
 
     def test_plugin_table_rejects_corruption(self):
         names=["FalloutNV.esm","DLC.esm"]

@@ -51,6 +51,7 @@ struct Mojave;
 struct Session {
     world: Option<World>,
     blocked: bool,
+    regional_pending: bool,
     elapsed: f32,
     traffic: traffic::Traffic,
     markers: traffic::DebugMarkers,
@@ -61,6 +62,9 @@ struct Session {
 }
 
 thread_local! {
+    static REGIONAL_ID: Cell<u32> = const {Cell::new(0)};
+    static REGIONAL_TRAFFIC_ID: Cell<u32> = const {Cell::new(0)};
+    static WORLDS_ID: Cell<u32> = const {Cell::new(0)};
     static LOGISTICS_ID: Cell<u32> = const {Cell::new(0)};
     static GATES_ID: Cell<u32> = const {Cell::new(0)};
     static MODULES_ID: Cell<u32> = const {Cell::new(0)};
@@ -188,6 +192,24 @@ impl CodeModV03 for Mojave {
             )
             .map_err(|e| e.message)
         };
+        for (name, id) in [
+            ("ALife_Regional", &REGIONAL_ID),
+            ("ALife_RegionalTraffic", &REGIONAL_TRAFFIC_ID),
+            ("ALife_Worlds", &WORLDS_ID),
+        ] {
+            id.set(
+                script::register(
+                    name,
+                    &[script::Param {
+                        name: "index".into(),
+                        kind: script::ParamType::Int,
+                        optional: true,
+                    }],
+                    script::ParamType::Text,
+                )
+                .map_err(|e| e.message)?,
+            );
+        }
         LOGISTICS_ID.set(
             script::register(
                 "ALife_Logistics",
@@ -332,6 +354,32 @@ impl CodeModV03 for Mojave {
     }
 
     fn call_function(id: u32, args: &[Value], _: &CallCtx) -> Result<Value, String> {
+        if id == WORLDS_ID.get() || id == REGIONAL_ID.get() || id == REGIONAL_TRAFFIC_ID.get() {
+            let index = args
+                .first()
+                .and_then(Value::as_int)
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+            let report = if id == WORLDS_ID.get() {
+                survey::atlas().map_or_else(
+                    || "No baked world metadata".into(),
+                    |a| a.worlds_report(index),
+                )
+            } else {
+                SESSION.with_borrow(|s| {
+                    s.world.as_ref().map_or_else(
+                        || s.status(),
+                        |w| {
+                            if id == REGIONAL_ID.get() {
+                                w.regional_report(index)
+                            } else {
+                                w.regional_traffic(index)
+                            }
+                        },
+                    )
+                })
+            };
+            return Ok(Value::Text(report));
+        }
         if id == LOGISTICS_ID.get() {
             let town = args
                 .first()
@@ -625,6 +673,27 @@ impl Session {
         if first {
             self.survey.configure(w);
             w.configure_commodities(&roadside::freight::catalog());
+            self.regional_pending = survey::atlas().is_some_and(|a| a.region.is_some())
+                && !cfg!(feature = "debug-proxies");
+        }
+        // Decoding a full 512-node atlas and generating its regional plan
+        // share a frame fuel budget. Initialize in two callbacks. On load,
+        // neither layer advances until both are ready.
+        let initializing = first && self.regional_pending;
+        let configured = !first && self.regional_pending;
+        if configured {
+            let plan = survey::atlas().and_then(|a| {
+                region::Plan::from_atlas(
+                    a,
+                    crate::routes::baked_form(survey::bake(), 4),
+                    crate::routes::baked_form(survey::bake(), 6),
+                )
+            });
+            w.configure_region(plan, settings::get().regional);
+            self.regional_pending = false;
+        }
+        if !initializing {
+            w.regional_enabled(settings::get().regional);
         }
         let changed = now > w.cursor;
         if first || changed {
@@ -632,6 +701,12 @@ impl Session {
         }
         if fresh {
             w.seed_convoy_corridor();
+        }
+        if initializing {
+            // Preserve the legacy and any existing regional snapshot.
+            // Configure the new regional plan on the following callback.
+            self.save();
+            return;
         }
         // Skip intermediate catch-up hops after sleep or fast travel.
         let jumped = now.saturating_sub(w.cursor) > 1;
@@ -649,7 +724,7 @@ impl Session {
         let dispatched = self.shops.dispatch(w);
         self.elapsed += dt.max(0.0);
         self.traffic.advance(dt);
-        if !first && !changed && !dispatched && self.elapsed < 0.5 {
+        if !first && !configured && !changed && !dispatched && self.elapsed < 0.5 {
             return;
         }
         self.elapsed = 0.0;
@@ -728,10 +803,10 @@ impl Session {
             self.active = (0..w.parties.len())
                 .filter(|&id| !w.locked(id) && !w.inactive(id) && !self.road.held(id))
                 .count();
-            if first || changed || dispatched || before != *w {
+            if first || configured || changed || dispatched || before != *w {
                 self.save();
             }
-            if first {
+            if first || configured {
                 log::write(log::Level::Info, &self.status());
             }
             return;
@@ -797,7 +872,7 @@ impl Session {
         self.markers.sync(&rows);
         self.active = self.traffic.sync(&local, rows);
         // Checkpoint stock and the once-per-leg marker when they change.
-        if first || changed || dispatched || before != *w {
+        if first || configured || changed || dispatched || before != *w {
             self.save();
         }
         if first {

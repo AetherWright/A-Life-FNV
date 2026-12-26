@@ -38,3 +38,8 @@ description = "Show a message when no baked route data is installed."
 type = "bool"
 default = true
 description = "Open the roadside trade ledger with two inventories and a combined offer. Turn off for dialogue and civilian native barter; NCR military issue remains restricted."
+
+[regional_simulation]
+type = "bool"
+default = true
+description = "Enable procedural regional settlement freight and virtual patrol duties from a fresh 0.18+ Mojave bake. Turning it off pauses regional movement without discarding stocks."

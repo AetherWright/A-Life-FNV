@@ -3,7 +3,9 @@ pub mod atlas;
 pub mod logistics;
 pub mod map;
 use logistics::{Catalog, Commodity, Goods, Ledger, SUPPLEMENTAL};
+pub mod region;
 pub mod routes;
+use std::sync::Arc;
 pub mod trade;
 pub mod warehouse;
 pub use map::Formation;
@@ -193,9 +195,19 @@ pub struct World {
     accounts: Accounts,
     #[serde(skip)]
     network: Network,
+    #[serde(default, skip_serializing_if = "region_empty")]
+    regional: Arc<region::State>,
+    #[serde(skip)]
+    regional_plan: Option<Arc<region::Plan>>,
+    #[serde(skip)]
+    regional_enabled: bool,
     // Recompute from the loaded quest before advancing. Never persist quest state.
     #[serde(skip)]
     outpost_locked: bool,
+}
+
+fn region_empty(state: &region::State) -> bool {
+    state.empty()
 }
 
 fn no_merchant_stock(values: &[Option<warehouse::MerchantStock>; 6]) -> bool {
@@ -297,6 +309,9 @@ impl World {
             hub_imports: [0; 2],
             network: Network::default(),
             accounts: Accounts::default(),
+            regional: Arc::default(),
+            regional_plan: None,
+            regional_enabled: false,
         };
         w.ledger = Ledger::legacy(w.stock, &w.parties);
         w
@@ -305,6 +320,33 @@ impl World {
         if !cfg!(feature = "debug-proxies") {
             self.ledger.configure(catalog);
         }
+    }
+    pub fn configure_region(&mut self, plan: Option<region::Plan>, enabled: bool) {
+        self.regional_plan = plan.map(Arc::new);
+        self.regional_enabled = enabled;
+        if let Some(p) = &self.regional_plan {
+            if enabled {
+                Arc::make_mut(&mut self.regional).configure(p, &self.ledger);
+            }
+        }
+    }
+    pub fn regional_enabled(&mut self, enabled: bool) {
+        if enabled && !self.regional_enabled {
+            if let Some(p) = &self.regional_plan {
+                Arc::make_mut(&mut self.regional).configure(p, &self.ledger);
+            }
+        }
+        self.regional_enabled = enabled;
+    }
+    pub fn regional_report(&self, site: Option<usize>) -> String {
+        self.regional_plan.as_ref().map_or_else(||"Regional atlas unavailable; re-bake with 0.18 or newer. Existing stock is retained.".into(),
+            |plan|self.regional.report(plan,&self.ledger,self.regional_enabled,site))
+    }
+    pub fn regional_traffic(&self, index: Option<usize>) -> String {
+        self.regional_plan.as_ref().map_or_else(
+            || "Regional atlas unavailable".into(),
+            |plan| self.regional.traffic_report(plan, index),
+        )
     }
     pub fn commodity_catalog(&self) -> &Catalog {
         &self.ledger.catalog
@@ -694,7 +736,7 @@ impl World {
     }
 
     pub fn restore(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > 65536 {
+        if bytes.len() > 262144 {
             return None;
         }
         let initial = Self::new(0);
@@ -727,7 +769,8 @@ impl World {
         if legacy_ledger {
             w.ledger = Ledger::legacy(w.stock, &w.parties);
         }
-        if !w.ledger.valid(&w.stock, &w.parties, &w.replacement_at)
+        if !w.regional.valid()
+            || !w.ledger.valid(&w.stock, &w.parties, &w.replacement_at)
             || w.version != 1
             || w.veteran_hops > 12
             || w.accounts
@@ -899,7 +942,15 @@ impl World {
 
     /// Real parties own their movement and combat; hold all their strategic slots.
     pub fn advance_with_held(&mut self, target: u64, held: u16) -> u64 {
-        let count = target.saturating_sub(self.cursor).min(MAX_STEPS);
+        // The procedural layer performs bounded depot updates hourly.
+        // Catch up at most one such hour per callback to leave fuel
+        // headroom for materialization, other mods and serialization.
+        let batch = if self.regional_enabled && self.regional_plan.is_some() {
+            6
+        } else {
+            MAX_STEPS
+        };
+        let count = target.saturating_sub(self.cursor).min(batch);
         for _ in 0..count {
             self.cursor += 1;
             self.step(held);
@@ -966,6 +1017,18 @@ impl World {
             }
         }
         self.encounters(held);
+        if self.regional_enabled {
+            if let Some(plan) = &self.regional_plan {
+                Arc::make_mut(&mut self.regional).step(
+                    self.cursor,
+                    plan,
+                    &mut self.ledger,
+                    &mut self.stock,
+                    self.network.quarry == Some(true),
+                    self.outpost_locked,
+                );
+            }
+        }
     }
 
     fn arrive(&mut self, id: usize, limit: u8, extra: &Goods) {

@@ -171,7 +171,18 @@ def canonical(raw, slots):
     return (slots[min(slot, len(slots)-1)] << 24) | local
 
 
-def records(f, end, slots, world=None, cell=None, depth=0, target=lambda: None):
+def world_policy(fid, names, target):
+    if fid == target:
+        return 1  # Mojave: only active regional simulation
+    origin = names[fid >> 24].casefold()
+    if origin in ("deadmoney.esm", "lonesomeroad.esm"):
+        return 0  # protected stories; overrides cannot change this
+    if origin == "honesthearts.esm":
+        return 2  # Zion candidate: inventory local faction evidence only
+    return 3      # unmanaged/opt-in later
+
+
+def records(f, end, slots, world=None, cell=None, depth=0, target=lambda: None, candidate=lambda _world: False):
     """Walk bounded WRLD groups. Canonicalize only actual FormID fields."""
     if depth > 16:
         raise ValueError("excessive group depth")
@@ -192,7 +203,7 @@ def records(f, end, slots, world=None, cell=None, depth=0, target=lambda: None):
                 f, stop, slots,
                 canonical(flags, slots) if form == 1 else world,
                 canonical(flags, slots) if form in (6, 8, 9, 10) else cell,
-                depth + 1, target,
+                depth + 1, target, candidate,
             )
             continue
         stop = start + 24 + size
@@ -211,7 +222,8 @@ def records(f, end, slots, world=None, cell=None, depth=0, target=lambda: None):
         # Still yield identity tombstones for references moved out of the
         # Mojave, but avoid decompressing their geometry and placements.
         if flags & 0x20 or (tag in (b"CELL",b"LAND",b"NAVM",b"ACHR",b"REFR")
-                and (world is None or world != target())):
+                and (world is None or world != target())
+                and not (tag == b"ACHR" and candidate(world))):
             f.seek(stop)
             yield tag, fid, flags, world, cell, []
             continue
@@ -239,7 +251,7 @@ def load(path, found=None, evidence=None, manifest=None):
     worlds, cells, textures, sets, lands, meshes, markers, placements = ({}
         for _ in range(8))
     target = None
-    sources = {}
+    sources, labels, cell_world, candidate_actors = {}, {}, {}, {}
     for path, slots in zip(paths, maps):
         count = 0
         seen = set()
@@ -250,7 +262,8 @@ def load(path, found=None, evidence=None, manifest=None):
         def ref_field(data):
             return pack("<I", ref(data)) + data[4:]
         with path.open("rb") as f:
-            for tag, fid, flags, world, cell, subs in records(f, path.stat().st_size, slots, target=lambda: target):
+            for tag, fid, flags, world, cell, subs in records(f, path.stat().st_size, slots, target=lambda: target,
+                    candidate=lambda w: w in worlds and world_policy(w,names,target)==2):
                 # Match the host: the first definition in a plugin wins
                 # over duplicate definitions within that same file.
                 if (tag, fid) in seen:
@@ -275,6 +288,12 @@ def load(path, found=None, evidence=None, manifest=None):
                         if not deleted:
                             found[fid] = (tag, name.casefold())
                             sources[fid] = path.name
+                    if tag == b"FACT":
+                        labels.pop(fid,None)
+                        if not deleted:
+                            label=string(s.get(b"FULL",b"")).strip()
+                            if label:
+                                labels[fid]=label
                     if evidence is not None and tag == b"NPC_":
                         evidence["npc_factions"].pop(fid, None)
                         if not deleted:
@@ -290,12 +309,20 @@ def load(path, found=None, evidence=None, manifest=None):
                     if not deleted:
                         textures[fid] = name, ref(s.get(b"TNAM", bytes(4)))
                 elif tag == b"CELL":
+                    cell_world.pop(fid,None)
+                    if not deleted and world is not None:
+                        cell_world[fid]=world
                     cells.pop(fid, None)
                     if not deleted and world == target and world is not None:
                         cells[fid] = unpack_from("<ii", s[b"XCLC"]) if b"XCLC" in s else None
                 elif tag in (b"ACHR", b"REFR"):
                     markers.pop(fid, None)
                     placements.pop(fid, None)
+                    candidate_actors.pop(fid,None)
+                    if (tag == b"ACHR" and world in worlds and world_policy(world,names,target)==2
+                            and not deleted and not disabled and b"XESP" not in s
+                            and cell is not None and len(s.get(b"NAME",b""))==4):
+                        candidate_actors[fid]=(world,cell,ref(s[b"NAME"]))
                     if deleted or world != target or world is None or cell is None:
                         continue
                     if tag == b"REFR" and b"XMRK" in s:
@@ -351,10 +378,46 @@ def load(path, found=None, evidence=None, manifest=None):
     meshes = {fid: parts for fid,parts in meshes.items() if parts[0] in cells}
     marks = {i: m for i,m in markers.items() if m["cell"] in cells}
     if evidence is not None:
+        # Named factions are evidence, never inferred political ownership.
+        evidence["faction_names"]=labels
+        evidence["world_factions"]=defaultdict(lambda: defaultdict(int))
+        for world,cell,base in candidate_actors.values():
+            if world not in worlds or cell_world.get(cell)!=world or (found or {}).get(base,(None,""))[0]!=b"NPC_":
+                continue
+            for fid in evidence["npc_factions"].get(base,set()):
+                if (found or {}).get(fid,(None,""))[0]==b"FACT":
+                    evidence["world_factions"][world][fid]+=1
         evidence["placements"] = [(fid,tag,base,xyz) for fid,(cell,tag,base,xyz)
             in placements.items() if cell in cells]
+        world_bases=defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+        def register_base(world,base):
+            if (found or {}).get(base,(None,""))[0]!=b"NPC_":
+                return
+            for faction in evidence["npc_factions"].get(base,set()):
+                if (found or {}).get(faction,(None,""))[0]==b"FACT":
+                    world_bases[world][faction][base]+=1
+        for _,tag,base,_ in evidence["placements"]:
+            if tag==b"ACHR":
+                register_base(target,base)
+        for world,cell,base in candidate_actors.values():
+            if world in worlds and cell_world.get(cell)==world:
+                register_base(world,base)
+        if manifest is not None:
+            def identity(fid):
+                return dict(id=fid,plugin=names[fid>>24],local_id=fid&0xffffff,
+                    editor=(found or {}).get(fid,(None,""))[1])
+            # These NPC bases are sightings, NOT safe spawn templates. A
+            # unique named quest NPC may appear here and must never be
+            # cloned automatically based on this evidence.
+            manifest["faction_registry"]=[
+                dict(world=world,**identity(faction),label=labels.get(faction,""),
+                     sightings=sum(bases.values()),bases=[dict(**identity(base),sightings=count)
+                         for base,count in sorted(bases.items())])
+                for world,factions in sorted(world_bases.items())
+                for faction,bases in sorted(factions.items())]
     if manifest is not None:
-        manifest["worldspaces"] = [{"id": fid, "editor": name, "baked": fid == target}
+        manifest["worldspaces"] = [{"id": fid, "editor": name, "baked": fid == target,
+            "policy": world_policy(fid,names,target), "policy_name": ("protected","mojave","candidate","unmanaged")[world_policy(fid,names,target)], "factions": dict((evidence or {}).get("world_factions",{}).get(fid,{}))}
             for fid,name in sorted(worlds.items())]
         if found is not None:
             manifest["item_catalog"] = [dict(id=fid, plugin=names[fid >> 24],
@@ -772,8 +835,13 @@ def bake(path, road_first=False):
         baked=len(lanes),
     )
     baked_atlas = atlas(marks, snaps, edges, hubs, lanes, attempts, forms, evidence, catalog)
+    baked_atlas["region"] = regional_atlas(baked_atlas, edges, marks, ranger, manifest["worldspaces"], evidence, catalog)
+    baked_atlas["version"] = 3
     rows=baked_atlas["logistics"]["nodes"]
-    stats.update(components=len({r["component"] for r in rows}),
+    stats.update(regional_sites=sum(row["kind"]>0 for row in baked_atlas["region"]["nodes"]),
+                 regional_links=len(baked_atlas["region"]["links"]),
+                 regional_factions=len(baked_atlas["region"]["factions"]),
+                 components=len({r["component"] for r in rows}),
                  cut_nodes=sum(r["cut"] for r in rows),
                  cut_edges=len(baked_atlas["logistics"]["bridges"]),
                  hub_routes=sum(hop != 65535 for r in rows for hop,_ in r["hub_routes"]),
@@ -905,7 +973,7 @@ def path_profile(points):
 def atlas(marks, snaps, edges, hubs, lanes, attempts, forms, evidence=None, catalog=None):
     """Offline marker graph, network catchments, road profiles and item identity.
     The graph is sparse: no invented bridge between disconnected components."""
-    fids = sorted(i for i in snaps if 0 < i <= 0xffffff and 0 < marks[i]["cell"] <= 0xffffff)
+    fids = sorted(i for i in snaps if i & 0xffffff and marks[i]["cell"] & 0xffffff)
     if len(fids) > 512:
         raise ValueError("atlas exceeds 512 reachable marker nodes")
     indexes = {fid: i for i, fid in enumerate(fids)}
@@ -1013,7 +1081,7 @@ def logistics(nodes, adj, hubs, indexes, evidence, catalog, forms):
                     routes[b][h] = (a,nd)
     # Evidence is near a marker, not territorial ownership, door safety,
     # current population, a verified merchant chest or an indoor path.
-    facts = [dict(ncr=[],legion=[],known_merchants=[],doors=[]) for _ in nodes]
+    facts = [dict(ncr=[],legion=[],known_merchants=[],doors=[],actors=[],factions=defaultdict(list)) for _ in nodes]
     faction = {key:catalog.get(slot,{}).get("id") for key,slot in [("ncr",4),("legion",6)]}
     known = {0x104C78,0xDA729,0x13D6A7,0x8CD27}
     for ref,tag,base,xyz in evidence.get("placements",[]):
@@ -1022,6 +1090,7 @@ def logistics(nodes, adj, hubs, indexes, evidence, catalog, forms):
             memberships=evidence.get("npc_factions",{}).get(base,set())
             labels=[key for key,fid in faction.items() if fid is not None and fid in memberships]
             if base in known: labels.append("known_merchants")
+            labels.append("actors")
         elif tag == b"REFR" and base_type == b"DOOR":
             labels=["doors"]
         else:
@@ -1035,11 +1104,124 @@ def logistics(nodes, adj, hubs, indexes, evidence, catalog, forms):
             if d <= 4096:
                 for label in labels:
                     facts[i][label].append(ref)
+                if "actors" in labels:
+                    names=evidence.get("faction_names",{})
+                    for f in memberships:
+                        if forms.get(f,(None,""))[0]==b"FACT" and (f in names or f in faction.values()):
+                            facts[i]["factions"][f].append(ref)
     rows = []
     for i in range(n):
         rows.append(dict(component=component[i],cut=i in cuts,bridge_end=i in bridge_nodes,
-                         hub_routes=routes[i],evidence={k:sorted(set(v)) for k,v in facts[i].items()}))
+                         hub_routes=routes[i],evidence={k:sorted(set(v)) for k,v in facts[i].items() if k!="factions"},
+                         factions={f:len(set(refs)) for f,refs in facts[i]["factions"].items()}))
     return dict(nodes=rows, bridges=sorted(bridges))
+
+
+# Bounded regional market/camp planner. All travel routes below consist only
+# of the existing verified sparse marker graph, never straight-line gaps.
+REGION_SITE_LIMIT = 96
+REGION_LINK_LIMIT = 384
+REGION_PATH_LIMIT = 64
+
+
+def regional_atlas(a, physical_edges, marks, ranger, worlds, evidence, catalog):
+    nodes, network = a["nodes"], a["logistics"]["nodes"]
+    known_factions={catalog[slot]["id"]:label for slot,label in ((4,"NCR"),(6,"Legion")) if slot in catalog}
+    names={**evidence.get("faction_names",{}),**known_factions}
+    def top(facts):
+        return sorted(((int(f),min(65535,n)) for f,n in facts.items() if f in names and n>0),
+                      key=lambda x:(x[0] not in known_factions,-x[1],x[0]))[:8]
+    rows = [dict(kind=0,hub=255,actors=min(65535,len(r["evidence"]["actors"])),
+                 factions=top(r["factions"])) for r in network]
+    station={fid:i+8 for i,fid in enumerate(ranger["markers"].values()) if fid is not None}
+    # Use the confirmed legacy hub marker (not every marker in its catchment).
+    used_hubs=set()
+    candidates=[]
+    for i,(n,r) in enumerate(zip(nodes,network)):
+        root = next((h for h,(hop,d) in enumerate(r["hub_routes"]) if hop==i and d==0),None)
+        root=station.get(n["id"],root)
+        if root is not None and root not in used_hubs:
+            rows[i].update(kind=3,hub=root)
+            used_hubs.add(root)
+        elif n["icon"] in (1,2,3,8) or r["evidence"]["known_merchants"]:
+            kind=1 if n["icon"] in (1,2) or r["evidence"]["known_merchants"] else 2
+            candidates.append((-len(r["evidence"]["known_merchants"]),-rows[i]["actors"],n["id"],i,kind))
+    for _,__,___,i,kind in sorted(candidates)[:max(0,REGION_SITE_LIMIT-len(used_hubs))]:
+        rows[i]["kind"]=kind
+    sites={i for i,r in enumerate(rows) if r["kind"]}
+    # Explicitly keep Quarry travel closed until the existing runtime gate
+    # clears both bosses. Test each verified edge's geometry, not its name.
+    quarry=[m["xyz"] for m in marks.values() if not m["disabled"] and m["name"].casefold()=="quarry junction"]
+    blocked=set()
+    if quarry:
+        for e in physical_edges:
+            if any(dist(p[:2],q[:2])<=8192 for p in e["path"] for q in quarry):
+                blocked.add((e["a"],e["b"]))
+    adj=[[] for _ in nodes]
+    for u,v,d in a["edges"]:
+        gate=(nodes[u]["id"],nodes[v]["id"]) in blocked
+        adj[u].append((v,d,gate)); adj[v].append((u,d,gate))
+    links={}
+    for start in sorted(sites):
+        # Precompute a few nearby market destinations and one hub. Stop
+        # paths at the length/hop bounds; they do not shortcut obstacles.
+        best={start:0}; parent={}; heap=[(0,start)]; matches=[]; hub=None
+        while heap:
+            d,u=heappop(heap)
+            if d!=best[u] or d>120000: continue
+            if u!=start and u in sites:
+                if len(matches)<3: matches.append(u)
+                if rows[u]["kind"]==3 and hub is None: hub=u
+                if len(matches)>=3 and hub is not None: break
+            for v,w,gate in adj[u]:
+                nd=d+w
+                if nd<best.get(v,120001) and nd<=120000:
+                    best[v]=nd;parent[v]=(u,gate);heappush(heap,(nd,v))
+        for end in sorted(set(matches+([hub] if hub is not None else []))):
+            path=[end]; gate=False
+            while path[-1]!=start:
+                prev,closed=parent[path[-1]]
+                gate|=closed;path.append(prev)
+            if len(path)>REGION_PATH_LIMIT: continue
+            if start<end:path.reverse()
+            key=(min(start,end),max(start,end))
+            links.setdefault(key,dict(a=key[0],b=key[1],length=best[end],quarry=gate,path=path))
+    # World policy is inventoried even for protected maps. No actors from
+    # those maps enter the Mojave graph or stock planning.
+    world_rows=[dict(id=w["id"],editor=w["editor"] or "Unnamed",policy=w["policy"],
+                     factions=top(w["factions"])) for w in worlds]
+    # Count distinct nearby Mojave sightings from this atlas only.
+    mojave=defaultdict(int)
+    for r in network:
+        for f,n in r["factions"].items():mojave[f]+=n
+    for w in world_rows:
+        if w["policy"]==1:w["factions"]=top(mojave)
+    used={f for row in rows+world_rows for f,_ in row["factions"]}
+    if len(used)>1024 or len(world_rows)>512 or len(links)>REGION_LINK_LIMIT:
+        raise ValueError("regional atlas exceeds bounded world/faction/link limits")
+    return dict(nodes=rows,factions=[(f,names[f]) for f in sorted(used)],worlds=world_rows,
+                links=[links[k] for k in sorted(links)])
+
+
+def regional_payload(region):
+    def label(s):
+        data=s.encode("utf8")[:64].decode("utf8","ignore").encode("utf8")
+        return bytes([len(data)])+data
+    factions=region["factions"]; index={f:i for i,(f,_) in enumerate(factions)}
+    def evidence(rows):
+        return bytes([len(rows)])+b"".join(pack("<HH",index[f],count) for f,count in rows)
+    body=bytearray(pack("<H",len(factions)))
+    for f,name in factions:body.extend(pack("<I",f)+label(name))
+    body.extend(pack("<H",len(region["worlds"])))
+    for w in region["worlds"]:
+        body.extend(pack("<IB",w["id"],w["policy"])+label(w["editor"])+evidence(w["factions"]))
+    for row in region["nodes"]:
+        body.extend(pack("<BBH",row["kind"],row["hub"],row["actors"])+evidence(row["factions"]))
+    body.extend(pack("<H",len(region["links"])))
+    for link in region["links"]:
+        body.extend(pack("<HHIBB",link["a"],link["b"],link["length"],link["quarry"],len(link["path"])))
+        body.extend(b"".join(pack("<H",i) for i in link["path"]))
+    return body
 
 
 def atlas_payload(a):
@@ -1056,13 +1238,15 @@ def atlas_payload(a):
         body.extend(pack("<IB",fid,kind))
     for i,r in sorted(profiles.items()):
         body.extend(pack("<BIIIHB",int(i),r["length"],r["ascent"],r["descent"],r["grade"],r["paint"]))
-    if a["version"] == 2:
+    if a["version"] >= 2:
         for row in a["logistics"]["nodes"]:
             bits = int(row["cut"]) | (int(row["bridge_end"]) << 1)
             counts = [min(65535,len(row["evidence"][key])) for key in ("ncr","legion","known_merchants","doors")]
             body.extend(pack("<HB4H",row["component"],bits,*counts))
             for hop,cost in row["hub_routes"]:
                 body.extend(pack("<HI",hop,cost))
+    if a["version"]==3:
+        body.extend(regional_payload(a["region"]))
     return b"AIDX" + pack("<I",len(body)) + body
 
 
@@ -1153,7 +1337,7 @@ def payload(graph):
     )
 
 
-CAPACITY = 184344 + 8 + 8192 * 8 + 128 + 163840 + 204800 + 65536
+CAPACITY = 184344 + 8 + 8192 * 8 + 128 + 163840 + 204800 + 65536 + 131072
 SLOT = b"ALIFE-ROADS-V2!!" + bytes([254]) * (4 + CAPACITY)
 
 
@@ -1178,8 +1362,8 @@ def personalize(template, dest, lanes):
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.17.0":
-            raise ValueError("use the original 0.17.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.18.0":
+            raise ValueError("use the original 0.18.0 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -1219,7 +1403,7 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.17.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.18.0 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
@@ -1261,7 +1445,7 @@ def main():
                 parser.error("invalid form catalog entry")
             trailer=trailer[end:]
         if trailer:
-            if len(trailer)<9 or trailer[:4]!=b"AIDX" or u32(trailer[4:8])>len(trailer)-8 or trailer[8] not in (1,2):
+            if len(trailer)<9 or trailer[:4]!=b"AIDX" or u32(trailer[4:8])>len(trailer)-8 or trailer[8] not in (1,2,3):
                 parser.error("invalid atlas extension")
             extension = trailer[8+u32(trailer[4:8]):]
             if extension and not extension.startswith(b"ARGR\x01"):
@@ -1269,7 +1453,7 @@ def main():
         if cursor > len(data) or not count:
             parser.error("invalid or empty lane data")
         args.out.mkdir(exist_ok=True, parents=True)
-        output = args.out / "ALife-FNV-0.17.0-local.zip"
+        output = args.out / "ALife-FNV-0.18.0-local.zip"
         personalize(args.template, output, original)
         print("Baked plugin order", names, flush=True)
         print(f"Reused {count} baked lanes and {cells} indexed cells from {args.reuse_roads}")
@@ -1320,7 +1504,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.17.0-local.zip"
+            output = args.out / "ALife-FNV-0.18.0-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return

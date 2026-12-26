@@ -299,3 +299,34 @@ migration of legacy vanilla IDs), classify safe trade goods independently of
 faction issue equipment, generate supply and demand per settlement from the
 merged atlas, expand from fixed hubs to a dynamic graph, and add faction
 territory and reinforcement simulation without using distant WorldSim agents.
+
+
+## 0.18.0 — regional Mojave and worldspace policy
+
+Move toward a procedural world without changing the existing live party ABI.
+Atlas v3 classifies eligible markers, inventories faction sightings and bakes
+shortest verified multi-edge regional links. The Rust regional planner
+maintains bounded persistent local depots and BTreeMap<Commodity, u16>
+manifests, with actual source debits, capacity-limited arrivals, deterministic
+consumption/production and supply-funded virtual patrol coverage. Hubs
+reference the existing ledger, not duplicate inventories. Stable identities
+and retained dormant state allow rebakes; changed geometry or closed gates
+hold in-flight goods. The snapshot remains atomic with the original world.
+The regional layer does no actor or vanilla-record writes, uses no WorldSim agent slots and
+has a six-step catch-up bound. Its local patrols and freight are not yet
+embodied. No new vanilla NPCs, faction relations or quest stages are edited.
+
+World policy is based on origin: active WastelandNV, protected Dead Money
+and Lonesome Road, candidate Honest Hearts, unmanaged other maps. The baker
+records Zion's named local and base-game faction placements without
+creating traffic there. Future migration should require a verified
+cross-world connection, quest eligibility, source faction surplus, target
+capacity and explicitly permitted policy. Do not inject travel into the
+protected stories. Old World Blues and mod-added worldspaces stay inactive
+until they have independent geometry and rules.
+
+Next: gradually promote regional parties through the existing nearby actor
+pool; use durable plugin/local commodity keys for physical trade; then
+procedural faction bases, recruitment, real equipment and logistics-limited
+influence before combat/territory changes. Validate live quest corridors
+and settlements before allowing Zion traffic.

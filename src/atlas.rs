@@ -47,6 +47,68 @@ pub struct Logistics {
     pub evidence: [u16; 4],
     pub hubs: [Option<HubRoute>; LEGACY_TOWNS],
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorldPolicy {
+    Protected,
+    Mojave,
+    Candidate,
+    Unmanaged,
+}
+impl WorldPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Protected => "protected",
+            Self::Mojave => "active Mojave",
+            Self::Candidate => "candidate (evidence only)",
+            Self::Unmanaged => "unmanaged",
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct FactionInfo {
+    pub id: u32,
+    pub name: String,
+}
+pub type Presence = Vec<(u16, u16)>;
+#[derive(Clone, Debug)]
+pub struct WorldInfo {
+    pub id: u32,
+    pub editor: String,
+    pub policy: WorldPolicy,
+    pub factions: Presence,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteKind {
+    Transit,
+    Market,
+    Post,
+    Hub(u8),
+}
+#[derive(Clone, Debug)]
+pub struct RegionalNode {
+    pub kind: SiteKind,
+    pub actors: u16,
+    pub factions: Presence,
+}
+#[derive(Clone, Debug)]
+pub struct RegionalLink {
+    pub a: u16,
+    pub b: u16,
+    pub length: u32,
+    pub quarry: bool,
+    pub path: Vec<u16>,
+}
+#[derive(Default, Debug)]
+pub struct RegionalAtlas {
+    pub factions: Vec<FactionInfo>,
+    pub worlds: Vec<WorldInfo>,
+    pub nodes: Vec<RegionalNode>,
+    pub links: Vec<RegionalLink>,
+}
+pub const REGION_SITE_LIMIT: usize = 96;
+pub const REGION_LINK_LIMIT: usize = 384;
+pub const REGION_PATH_LIMIT: usize = 64;
+
 #[derive(Default, Debug)]
 pub struct Atlas {
     pub plugins: Vec<String>,
@@ -55,6 +117,7 @@ pub struct Atlas {
     pub items: Vec<(u32, ItemKind)>,
     pub profiles: [Option<Profile>; LEGACY_ROADS],
     pub logistics: Vec<Logistics>,
+    pub region: Option<RegionalAtlas>,
 }
 struct Reader<'a>(&'a [u8]);
 impl Reader<'_> {
@@ -96,7 +159,7 @@ impl Atlas {
         let valid_id = |id| crate::routes::valid_baked_id(id, plugins.len());
         let mut r = Reader(bytes);
         let version = r.u8()?;
-        if !matches!(version, 1 | 2) {
+        if !matches!(version, 1..=3) {
             return None;
         }
         let (n, e, i, p) = (
@@ -179,7 +242,7 @@ impl Atlas {
             }
             out.profiles[index] = Some(profile);
         }
-        if version == 2 {
+        if version >= 2 {
             for _ in 0..n {
                 let component = r.u16()?;
                 let flags = r.u8()?;
@@ -254,6 +317,9 @@ impl Atlas {
                 }
             }
         }
+        if version == 3 {
+            out.region = Some(RegionalAtlas::read(&mut r, &out)?);
+        }
         r.0.is_empty().then_some(out)
     }
     pub fn route_to_hub(&self, node: usize, hub: usize) -> Option<HubRoute> {
@@ -282,11 +348,48 @@ impl Atlas {
         }
         Some((&self.plugins[(id >> 24) as usize], id & 0xffffff))
     }
-    fn label(&self, id: u32) -> String {
+    pub fn label(&self, id: u32) -> String {
         self.identity(id).map_or_else(
             || format!("invalid {id:08X}"),
             |(plugin, local)| format!("{plugin}:{local:06X}"),
         )
+    }
+    pub fn worlds_report(&self, index: Option<usize>) -> String {
+        let Some(region) = &self.region else {
+            return "No world policy metadata: re-bake with 0.18 or newer".into();
+        };
+        if let Some(i) = index {
+            let Some(w) = region.worlds.get(i) else {
+                return format!("Choose world 0-{}", region.worlds.len().saturating_sub(1));
+            };
+            let evidence = if w.factions.is_empty() {
+                "none verified".into()
+            } else {
+                w.factions
+                    .iter()
+                    .filter_map(|&(i, n)| {
+                        region
+                            .factions
+                            .get(i as usize)
+                            .map(|f| format!("{} {} ({})", f.name, n, self.label(f.id)))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "World {i} {} | {} | {} | faction sightings: {evidence}",
+                w.editor,
+                self.label(w.id),
+                w.policy.label()
+            )
+        } else {
+            format!("{} worlds | Mojave active | {} protected | {} candidates | {} unmanaged | use ALife_Worlds <index>", region.worlds.len(),
+                region.worlds.iter().filter(|w|w.policy==WorldPolicy::Protected).count(),
+                region.worlds.iter().filter(|w|w.policy==WorldPolicy::Candidate).count(),
+                region.worlds.iter().filter(|w|w.policy==WorldPolicy::Unmanaged).count())
+                + &region.worlds.iter().enumerate().filter(|(_,w)|w.policy!=WorldPolicy::Unmanaged).take(24)
+                    .map(|(i,w)|format!(" | {i}: {} ({})",w.editor,w.policy.label())).collect::<String>()
+        }
     }
     pub fn report(&self, node: Option<usize>) -> String {
         if let Some(index) = node {
@@ -309,8 +412,20 @@ impl Atlas {
                 .map_or_else(String::new, |r| {
                     format!(" | next: {}", self.nodes[r.next as usize].name)
                 });
+            let regional = self
+                .region
+                .as_ref()
+                .and_then(|r| r.nodes.get(index).map(|p| (r, p)))
+                .map_or_else(String::new, |(r, p)| {
+                    format!(
+                        " | {:?}, {} nearby actors | factions {}",
+                        p.kind,
+                        p.actors,
+                        r.presence_report(&p.factions)
+                    )
+                });
             format!(
-                "Node {index} {} | marker {} | cell {} | type {} | {} links | {hub}{detail}{hop}",
+                "Node {index} {} | marker {} | cell {} | type {} | {} links | {hub}{detail}{hop}{regional}",
                 n.name,
                 self.label(n.id),
                 self.label(n.cell),
@@ -339,5 +454,182 @@ impl Atlas {
                 self.plugins.len()
             )
         }
+    }
+}
+
+impl RegionalAtlas {
+    fn read(r: &mut Reader<'_>, atlas: &Atlas) -> Option<Self> {
+        let fc = r.u16()? as usize;
+        if fc > 1024 {
+            return None;
+        }
+        let valid = |id| crate::routes::valid_baked_id(id, atlas.plugins.len());
+        let mut out = Self::default();
+        let mut last = 0;
+        for _ in 0..fc {
+            let id = r.u32()?;
+            let len = r.u8()? as usize;
+            if !valid(id) || id <= last {
+                return None;
+            }
+            last = id;
+            out.factions.push(FactionInfo {
+                id,
+                name: r.text(len)?,
+            });
+        }
+        let presence = |r: &mut Reader<'_>| -> Option<Presence> {
+            let n = r.u8()?;
+            if n > 8 {
+                return None;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut out = Vec::new();
+            for _ in 0..n {
+                let (f, count) = (r.u16()?, r.u16()?);
+                if f as usize >= fc || count == 0 || !seen.insert(f) {
+                    return None;
+                }
+                out.push((f, count));
+            }
+            Some(out)
+        };
+        let wc = r.u16()? as usize;
+        if wc == 0 || wc > 512 {
+            return None;
+        }
+        last = 0;
+        let mut mojave = 0;
+        for _ in 0..wc {
+            let id = r.u32()?;
+            if !valid(id) || id <= last {
+                return None;
+            }
+            last = id;
+            let mode = r.u8()?;
+            let len = r.u8()? as usize;
+            let editor = r.text(len)?;
+            let origin = &atlas.plugins[(id >> 24) as usize];
+            let policy = match mode {
+                0 if origin.eq_ignore_ascii_case("DeadMoney.esm")
+                    || origin.eq_ignore_ascii_case("LonesomeRoad.esm") =>
+                {
+                    WorldPolicy::Protected
+                }
+                1 if id >> 24 == 0 && editor.eq_ignore_ascii_case("WastelandNV") => {
+                    mojave += 1;
+                    WorldPolicy::Mojave
+                }
+                2 if origin.eq_ignore_ascii_case("HonestHearts.esm") => WorldPolicy::Candidate,
+                3 if !["DeadMoney.esm", "LonesomeRoad.esm", "HonestHearts.esm"]
+                    .iter()
+                    .any(|n| origin.eq_ignore_ascii_case(n)) =>
+                {
+                    WorldPolicy::Unmanaged
+                }
+                _ => return None,
+            };
+            let factions = presence(r)?;
+            if matches!(policy, WorldPolicy::Protected | WorldPolicy::Unmanaged)
+                && !factions.is_empty()
+            {
+                return None;
+            }
+            out.worlds.push(WorldInfo {
+                id,
+                editor,
+                policy,
+                factions,
+            });
+        }
+        if mojave != 1 {
+            return None;
+        }
+        let mut hubs = std::collections::BTreeSet::new();
+        let mut sites = 0;
+        for _ in &atlas.nodes {
+            let (kind, hub, actors) = (r.u8()?, r.u8()?, r.u16()?);
+            let kind = match (kind, hub) {
+                (0, 255) => SiteKind::Transit,
+                (1, 255) => SiteKind::Market,
+                (2, 255) => SiteKind::Post,
+                (3, h) if (h as usize) < TOWNS.len() && hubs.insert(h) => SiteKind::Hub(h),
+                _ => return None,
+            };
+            sites += usize::from(kind != SiteKind::Transit);
+            let factions = presence(r)?;
+            if factions.iter().any(|&(_, count)| count > actors) {
+                return None;
+            }
+            out.nodes.push(RegionalNode {
+                kind,
+                actors,
+                factions,
+            });
+        }
+        if sites > REGION_SITE_LIMIT {
+            return None;
+        }
+        let lc = r.u16()? as usize;
+        if lc > REGION_LINK_LIMIT {
+            return None;
+        }
+        let edges = atlas
+            .edges
+            .iter()
+            .map(|e| ((e.a, e.b), e.length))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..lc {
+            let (a, b, length, gate, n) = (r.u16()?, r.u16()?, r.u32()?, r.u8()?, r.u8()? as usize);
+            if a >= b
+                || b as usize >= out.nodes.len()
+                || gate > 1
+                || length == 0
+                || length > 120000
+                || !(2..=REGION_PATH_LIMIT).contains(&n)
+                || [a, b]
+                    .iter()
+                    .any(|&v| out.nodes[v as usize].kind == SiteKind::Transit)
+                || !seen.insert((a, b))
+            {
+                return None;
+            }
+            let path = (0..n).map(|_| r.u16()).collect::<Option<Vec<_>>>()?;
+            if path.first() != Some(&a)
+                || path.last() != Some(&b)
+                || path.iter().collect::<std::collections::BTreeSet<_>>().len() != n
+            {
+                return None;
+            }
+            let measured = path.windows(2).try_fold(0u32, |d, p| {
+                d.checked_add(*edges.get(&(p[0].min(p[1]), p[0].max(p[1])))?)
+            })?;
+            if measured != length {
+                return None;
+            }
+            out.links.push(RegionalLink {
+                a,
+                b,
+                length,
+                quarry: gate == 1,
+                path,
+            });
+        }
+        Some(out)
+    }
+    pub fn presence_report(&self, evidence: &Presence) -> String {
+        if evidence.is_empty() {
+            return "none verified".into();
+        }
+        evidence
+            .iter()
+            .filter_map(|&(f, n)| {
+                self.factions
+                    .get(f as usize)
+                    .map(|f| format!("{} {n}", f.name))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }

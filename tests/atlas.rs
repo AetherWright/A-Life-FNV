@@ -101,3 +101,48 @@ fn atlas_keeps_plugin_scoped_items_and_nodes() {
     wrapper[pos] = 2;
     assert!(Atlas::from_bake(&wrapper).is_none());
 }
+
+#[test]
+fn regional_atlas_requires_real_connected_paths_and_world_policy() {
+    let mut b = sample();
+    b[0] = 3;
+    for i in 0..2u16 {
+        b.extend(0u16.to_le_bytes());
+        b.push(0);
+        b.extend([0; 8]);
+        for h in 0..8 {
+            b.extend((if h == 0 { 0u16 } else { u16::MAX }).to_le_bytes());
+            b.extend((if h == 0 && i == 1 { 120u32 } else { 0 }).to_le_bytes());
+        }
+    }
+    b.extend(1u16.to_le_bytes()); // one named faction
+    b.extend(123u32.to_le_bytes());
+    b.extend([3, b'N', b'C', b'R']);
+    b.extend(1u16.to_le_bytes());
+    b.extend(0xda726u32.to_le_bytes());
+    let mode = b.len();
+    b.push(1);
+    b.push(11);
+    b.extend(b"WastelandNV");
+    b.extend([1, 0, 0, 2, 0]); // faction 0, two sightings
+    b.extend([3, 0, 0, 0, 0]); // legacy hub 0
+    b.extend([2, 255, 2, 0, 1, 0, 0, 2, 0]); // post, two actors
+    b.extend(1u16.to_le_bytes());
+    b.extend([0, 0, 1, 0]);
+    b.extend(120u32.to_le_bytes());
+    b.extend([0, 2, 0, 0, 1, 0]);
+    let a = Atlas::decode(&b).expect("v3 graph");
+    assert_eq!(a.region.as_ref().unwrap().links.len(), 1);
+    assert!(a.worlds_report(Some(0)).contains("Mojave"));
+    assert!(a.report(Some(1)).contains("factions NCR 2"));
+    let mut invalid = b.clone();
+    invalid[mode] = 0;
+    assert!(Atlas::decode(&invalid).is_none());
+    let mut invalid = b.clone();
+    let last = invalid.len() - 2;
+    invalid[last] = 2;
+    assert!(Atlas::decode(&invalid).is_none());
+    for n in 0..b.len() {
+        assert!(Atlas::decode(&b[..n]).is_none());
+    }
+}
