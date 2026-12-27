@@ -52,6 +52,8 @@ struct Session {
     world: Option<World>,
     blocked: bool,
     regional_pending: bool,
+    boot_stage: u8,
+    checkpoint_pending: bool,
     elapsed: f32,
     traffic: traffic::Traffic,
     markers: traffic::DebugMarkers,
@@ -356,6 +358,10 @@ impl CodeModV03 for Mojave {
     }
 
     fn call_function(id: u32, args: &[Value], _: &CallCtx) -> Result<Value, String> {
+        // Commands must never mutate an incompletely restored world.
+        if SESSION.with_borrow(|s| s.boot_stage != 0 && s.boot_stage < 6) {
+            return Ok(Value::Text(SESSION.with_borrow(Session::status)));
+        }
         if id == ACTORS_ID.get() {
             let index = args
                 .first()
@@ -599,6 +605,19 @@ fn quarry_clearance() -> Option<bool> {
 
 impl Session {
     fn status(&self) -> String {
+        if self.boot_stage != 0 && self.boot_stage < 6 {
+            let phase = match self.boot_stage {
+                1 => "road geometry",
+                2 => survey::atlas_phase(),
+                3 => "restore and configure legacy network",
+                4 => "regional plan",
+                _ => "publish world",
+            };
+            return format!(
+                "A-Life {} | initializing: {phase}",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
         let Some(w) = &self.world else {
             return if self.blocked {
                 "A-Life paused: unsupported save"
@@ -642,6 +661,9 @@ impl Session {
     }
 
     fn save(&self) {
+        if self.boot_stage != 6 {
+            return;
+        }
         if let Some(w) = &self.world {
             if let Err(e) = storage::set(KEY, &w.snapshot()) {
                 log::write(log::Level::Error, &e.message);
@@ -662,9 +684,30 @@ impl Session {
         }
         let now = time as u64;
         let first = self.world.is_none();
+        if first {
+            if self.boot_stage <= 1 {
+                self.boot_stage = 1;
+                if !self.survey.load_step() {
+                    return;
+                }
+                self.boot_stage = 2;
+                // A populated bake gets an independent atlas budget.
+                if !survey::base_bake().is_empty() {
+                    return;
+                }
+            }
+            if self.boot_stage == 2 {
+                if !survey::advance_atlas() {
+                    return;
+                }
+                self.boot_stage = 3;
+                if !survey::base_bake().is_empty() {
+                    return;
+                }
+            }
+        }
         let mut fresh = false;
         if first {
-            self.survey.load();
             self.traffic.discover();
             self.world = match storage::get(KEY) {
                 Some(data) => World::restore(&data),
@@ -676,6 +719,7 @@ impl Session {
         }
         let Some(w) = self.world.as_mut() else {
             self.blocked = true;
+            self.boot_stage = 6;
             log::write(
                 log::Level::Error,
                 "A-Life invalid or unsupported snapshot. Preserving original data.",
@@ -688,21 +732,16 @@ impl Session {
             self.regional_pending = survey::atlas().is_some_and(|a| a.region.is_some())
                 && !cfg!(feature = "debug-proxies");
         }
-        // Decoding a full 512-node atlas and generating its regional plan
-        // share a frame fuel budget. Initialize in two callbacks. On load,
-        // neither layer advances until both are ready.
+        // Restore, regional plan construction and initial snapshot/projection
+        // each receive their own gameplay budget. The immutable plan is
+        // reused when loading another save in this Wasm instance.
         let initializing = first && self.regional_pending;
-        let configured = !first && self.regional_pending;
-        if configured {
-            let plan = survey::atlas().and_then(|a| {
-                region::Plan::from_atlas(
-                    a,
-                    crate::routes::baked_form(survey::base_bake(), 4),
-                    crate::routes::baked_form(survey::base_bake(), 6),
-                )
-            });
-            w.configure_region(plan, settings::get().regional);
+        let configured = self.boot_stage == 5;
+        if !first && self.regional_pending {
+            w.configure_region_shared(survey::plan(), settings::get().regional);
             self.regional_pending = false;
+            self.boot_stage = 5;
+            return;
         }
         if !initializing {
             w.regional_enabled(settings::get().regional);
@@ -715,11 +754,11 @@ impl Session {
             w.seed_convoy_corridor();
         }
         if initializing {
-            // Preserve the legacy and any existing regional snapshot.
-            // Configure the new regional plan on the following callback.
-            self.save();
+            // Do not expose or serialize a partially configured world.
+            self.boot_stage = 4;
             return;
         }
+        self.boot_stage = 6;
         // Skip intermediate catch-up hops after sleep or fast travel.
         let jumped = now.saturating_sub(w.cursor) > 1;
         if jumped {
@@ -730,9 +769,18 @@ impl Session {
             let stage = w.gates.then(outpost_stage).flatten();
             w.apply_outpost_stage(w.gates, stage);
         }
-        if w.advance_with_held(now, self.road.held_mask()) != 0 {
+        let remaining = w.advance_with_held(now, self.road.held_mask());
+        if changed && w.regional_plan.is_some() && settings::get().regional {
+            // Never combine an hourly economy batch with native promotion,
+            // snapshot comparison/serialization and route projection. Keep
+            // dirty state in memory; BeforeSave always checkpoints it.
+            self.checkpoint_pending = true;
             return;
         }
+        if remaining != 0 {
+            return;
+        }
+        let changed = changed || std::mem::take(&mut self.checkpoint_pending);
         let dispatched = self.shops.dispatch(w);
         self.elapsed += dt.max(0.0);
         self.traffic.advance(dt);

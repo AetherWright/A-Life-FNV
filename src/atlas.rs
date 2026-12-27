@@ -191,16 +191,50 @@ impl Reader<'_> {
         Some(std::str::from_utf8(s).ok()?.to_owned())
     }
 }
-impl Atlas {
-    pub fn from_bake(bytes: &[u8]) -> Option<Self> {
+/// Dense, bounded, temporary edge index. One zero-filled allocation instead
+/// of multiple tree builds and thousands of allocator-heavy lookups.
+/// Zero denotes absence; valid edge lengths are strictly positive.
+struct EdgeIndex {
+    n: usize,
+    lengths: Vec<u32>,
+}
+impl EdgeIndex {
+    fn new(n: usize) -> Self {
+        Self {
+            n,
+            lengths: vec![0; n * n],
+        }
+    }
+    fn get(&self, a: u16, b: u16) -> Option<u32> {
+        if a as usize >= self.n || b as usize >= self.n {
+            return None;
+        }
+        let v = self.lengths[a.min(b) as usize * self.n + a.max(b) as usize];
+        (v != 0).then_some(v)
+    }
+    fn set(&mut self, a: u16, b: u16, v: u32) {
+        self.lengths[a as usize * self.n + b as usize] = v;
+    }
+}
+
+/// Work is explicitly divided into gameplay-sized batches. No incomplete
+/// atlas is published. Native/offline callers may drive all steps immediately.
+pub struct AtlasDecoder<'a> {
+    r: Reader<'a>,
+    out: Atlas,
+    index: EdgeIndex,
+    version: u8,
+    counts: [usize; 4],
+    stage: u8,
+    remaining: usize,
+    seen_links: Vec<bool>,
+}
+impl<'a> AtlasDecoder<'a> {
+    pub fn from_bake(bytes: &'a [u8]) -> Option<Self> {
         let (names, body) = crate::routes::plugin_table(bytes)?;
-        Self::decode_with_plugins(crate::routes::atlas_data(body)?, &names)
+        Self::new(crate::routes::atlas_data(body)?, &names)
     }
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        Self::decode_with_plugins(bytes, &["FalloutNV.esm"])
-    }
-    fn decode_with_plugins(bytes: &[u8], plugins: &[&str]) -> Option<Self> {
-        let valid_id = |id| crate::routes::valid_baked_id(id, plugins.len());
+    fn new(bytes: &'a [u8], plugins: &[&str]) -> Option<Self> {
         let mut r = Reader(bytes);
         let version = r.u8()?;
         if !matches!(version, 1..=4) {
@@ -215,222 +249,381 @@ impl Atlas {
         if n > 512 || e > 4096 || i > 8192 || p > LEGACY_ROADS {
             return None;
         }
-        let mut out = Self {
+        let out = Atlas {
             plugins: plugins.iter().map(|n| (*n).to_owned()).collect(),
-            ..Self::default()
+            nodes: Vec::with_capacity(n),
+            edges: Vec::with_capacity(e),
+            items: Vec::with_capacity(i),
+            ..Atlas::default()
         };
-        let mut last = 0;
-        for _ in 0..n {
-            let (id, cell) = (r.u32()?, r.u32()?);
-            let position = [r.f32()?, r.f32()?, r.f32()?];
-            let (icon, hub, distance, len) = (r.u8()?, r.u8()?, r.u32()?, r.u8()?);
-            if id <= last
-                || !valid_id(id)
-                || !valid_id(cell)
-                || position.iter().any(|v| !v.is_finite() || v.abs() > 500000.)
-                || (hub != 255 && hub as usize >= LEGACY_TOWNS)
-                || (hub == 255 && distance != 0)
-            {
-                return None;
-            }
-            let name = r.text(len as usize)?;
-            out.nodes.push(Node {
-                id,
-                cell,
-                position,
-                icon,
-                hub: (hub != 255).then_some(hub),
-                hub_distance: distance,
-                name,
-            });
-            last = id;
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for _ in 0..e {
-            let (a, b, length) = (r.u16()?, r.u16()?, r.u32()?);
-            if a as usize >= n || b as usize >= n || a >= b || length == 0 || !seen.insert((a, b)) {
-                return None;
-            }
-            out.edges.push(Edge { a, b, length });
-        }
-        last = 0;
-        for _ in 0..i {
-            let id = r.u32()?;
-            let kind = match r.u8()? {
-                1 => ItemKind::Aid,
-                2 => ItemKind::Ammo,
-                3 => ItemKind::Misc,
-                _ => return None,
-            };
-            if !valid_id(id) || id <= last {
-                return None;
-            }
-            last = id;
-            out.items.push((id, kind));
-        }
-        for _ in 0..p {
-            let index = r.u8()? as usize;
-            let profile = Profile {
-                length: r.u32()?,
-                ascent: r.u32()?,
-                descent: r.u32()?,
-                grade_permille: r.u16()?,
-                painted_percent: r.u8()?,
-            };
-            if index >= LEGACY_ROADS
-                || out.profiles[index].is_some()
-                || profile.length == 0
-                || profile.painted_percent > 100
-            {
-                return None;
-            }
-            out.profiles[index] = Some(profile);
-        }
-        if version >= 2 {
-            for _ in 0..n {
-                let component = r.u16()?;
-                let flags = r.u8()?;
-                if component as usize >= n || flags > 3 {
-                    return None;
+        Some(Self {
+            r,
+            out,
+            index: EdgeIndex::new(n),
+            version,
+            counts: [n, e, i, p],
+            stage: 0,
+            remaining: 0,
+            seen_links: Vec::new(),
+        })
+    }
+    pub fn phase(&self) -> &'static str {
+        [
+            "markers",
+            "edges",
+            "items and profiles",
+            "hub routes",
+            "hub validation",
+            "regional evidence",
+            "regional links",
+            "actor catalog",
+            "edge geometry",
+            "complete",
+        ][self.stage as usize]
+    }
+    pub fn step(&mut self) -> Option<bool> {
+        let [n, e, i, p] = self.counts;
+        let r = &mut self.r;
+        let out = &mut self.out;
+        let index = &mut self.index;
+        let plugin_count = out.plugins.len();
+        let valid_id = |id| crate::routes::valid_baked_id(id, plugin_count);
+        match self.stage {
+            0 => {
+                let mut last = 0;
+                for _ in 0..n {
+                    let (id, cell) = (r.u32()?, r.u32()?);
+                    let position = [r.f32()?, r.f32()?, r.f32()?];
+                    let (icon, hub, distance, len) = (r.u8()?, r.u8()?, r.u32()?, r.u8()?);
+                    if id <= last
+                        || !valid_id(id)
+                        || !valid_id(cell)
+                        || position.iter().any(|v| !v.is_finite() || v.abs() > 500000.)
+                        || (hub != 255 && hub as usize >= LEGACY_TOWNS)
+                        || (hub == 255 && distance != 0)
+                    {
+                        return None;
+                    }
+                    let name = r.text(len as usize)?;
+                    out.nodes.push(Node {
+                        id,
+                        cell,
+                        position,
+                        icon,
+                        hub: (hub != 255).then_some(hub),
+                        hub_distance: distance,
+                        name,
+                    });
+                    last = id;
                 }
-                let evidence = [r.u16()?, r.u16()?, r.u16()?, r.u16()?];
-                let mut hubs = [None; LEGACY_TOWNS];
-                for route in &mut hubs {
-                    let (next, distance) = (r.u16()?, r.u32()?);
-                    if next == u16::MAX {
-                        if distance != 0 {
+            }
+            1 => {
+                for _ in 0..e {
+                    let (a, b, length) = (r.u16()?, r.u16()?, r.u32()?);
+                    if a as usize >= n
+                        || b as usize >= n
+                        || a >= b
+                        || length == 0
+                        || index.get(a, b).is_some()
+                    {
+                        return None;
+                    }
+                    index.set(a, b, length);
+                    out.edges.push(Edge { a, b, length });
+                }
+            }
+            2 => {
+                let mut last = 0;
+                for _ in 0..i {
+                    let id = r.u32()?;
+                    let kind = match r.u8()? {
+                        1 => ItemKind::Aid,
+                        2 => ItemKind::Ammo,
+                        3 => ItemKind::Misc,
+                        _ => return None,
+                    };
+                    if !valid_id(id) || id <= last {
+                        return None;
+                    }
+                    last = id;
+                    out.items.push((id, kind));
+                }
+                for _ in 0..p {
+                    let index = r.u8()? as usize;
+                    let profile = Profile {
+                        length: r.u32()?,
+                        ascent: r.u32()?,
+                        descent: r.u32()?,
+                        grade_permille: r.u16()?,
+                        painted_percent: r.u8()?,
+                    };
+                    if index >= LEGACY_ROADS
+                        || out.profiles[index].is_some()
+                        || profile.length == 0
+                        || profile.painted_percent > 100
+                    {
+                        return None;
+                    }
+                    out.profiles[index] = Some(profile);
+                }
+            }
+            3 => {
+                if self.version >= 2 {
+                    for _ in 0..n {
+                        let component = r.u16()?;
+                        let flags = r.u8()?;
+                        if component as usize >= n || flags > 3 {
                             return None;
                         }
-                    } else {
-                        if next as usize >= n {
-                            return None;
+                        let evidence = [r.u16()?, r.u16()?, r.u16()?, r.u16()?];
+                        let mut hubs = [None; LEGACY_TOWNS];
+                        for route in &mut hubs {
+                            let (next, distance) = (r.u16()?, r.u32()?);
+                            if next == u16::MAX {
+                                if distance != 0 {
+                                    return None;
+                                }
+                            } else {
+                                if next as usize >= n {
+                                    return None;
+                                }
+                                *route = Some(HubRoute { next, distance });
+                            }
                         }
-                        *route = Some(HubRoute { next, distance });
+                        out.logistics.push(Logistics {
+                            component,
+                            cut: flags & 1 != 0,
+                            bridge_end: flags & 2 != 0,
+                            evidence,
+                            hubs,
+                        });
                     }
                 }
-                out.logistics.push(Logistics {
-                    component,
-                    cut: flags & 1 != 0,
-                    bridge_end: flags & 2 != 0,
-                    evidence,
-                    hubs,
-                });
             }
-            // Build adjacency once: scanning every edge for all next hops
-            // costs too much guest fuel on a real map.
-            let mut links = vec![Vec::new(); n];
-            for e in &out.edges {
-                let (a, b) = (e.a as usize, e.b as usize);
-                if out.logistics[a].component != out.logistics[b].component {
-                    return None;
-                }
-                links[a].push((b, e.length));
-                links[b].push((a, e.length));
-            }
-            let mut roots = [None; LEGACY_TOWNS];
-            // Each step must be an actual graph edge with a strictly
-            // decreasing distance. Reject an invented or cyclic jump.
-            for (i, row) in out.logistics.iter().enumerate() {
-                let closest = row
-                    .hubs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(h, r)| r.map(|r| (r.distance, h as u8)))
-                    .min();
-                if closest != out.nodes[i].hub.map(|h| (out.nodes[i].hub_distance, h)) {
-                    return None;
-                }
-                for (h, route) in row.hubs.iter().enumerate() {
-                    let Some(route) = route else { continue };
-                    let j = route.next as usize;
-                    if j == i {
-                        if route.distance != 0 || roots[h].replace(i).is_some() {
-                            return None;
-                        }
-                    } else {
-                        let next = &out.logistics[j];
-                        let next_distance = next.hubs[h]?.distance;
-                        if next.component != row.component
-                            || !links[i].iter().any(|&(b, w)| {
-                                b == j && next_distance.checked_add(w) == Some(route.distance)
-                            })
+            4 => {
+                if self.version >= 2 {
+                    for e in &out.edges {
+                        if out.logistics[e.a as usize].component
+                            != out.logistics[e.b as usize].component
                         {
                             return None;
                         }
                     }
+                    let mut roots = [None; LEGACY_TOWNS];
+                    // Each step must be an actual graph edge with a strictly
+                    // decreasing distance. Reject an invented or cyclic jump.
+                    for (i, row) in out.logistics.iter().enumerate() {
+                        let closest = row
+                            .hubs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(h, r)| r.map(|r| (r.distance, h as u8)))
+                            .min();
+                        if closest != out.nodes[i].hub.map(|h| (out.nodes[i].hub_distance, h)) {
+                            return None;
+                        }
+                        for (h, route) in row.hubs.iter().enumerate() {
+                            let Some(route) = route else { continue };
+                            let j = route.next as usize;
+                            if j == i {
+                                if route.distance != 0 || roots[h].replace(i).is_some() {
+                                    return None;
+                                }
+                            } else {
+                                let next = &out.logistics[j];
+                                let next_distance = next.hubs[h]?.distance;
+                                if next.component != row.component
+                                    || index
+                                        .get(i as u16, j as u16)
+                                        .and_then(|w| next_distance.checked_add(w))
+                                        != Some(route.distance)
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            5 => {
+                if self.version >= 3 {
+                    out.region = Some(RegionalAtlas::read_header(r, out)?);
+                    self.remaining = r.u16()? as usize;
+                    if self.remaining > REGION_LINK_LIMIT {
+                        return None;
+                    }
+                    self.seen_links = vec![false; n * n];
+                }
+            }
+            6 => {
+                if self.version >= 3 {
+                    let lc = self.remaining.min(32);
+                    let seen = &mut self.seen_links;
+                    let out = out.region.as_mut()?;
+                    for _ in 0..lc {
+                        let (a, b, length, gate, n) =
+                            (r.u16()?, r.u16()?, r.u32()?, r.u8()?, r.u8()? as usize);
+                        if a >= b
+                            || b as usize >= out.nodes.len()
+                            || gate > 1
+                            || length == 0
+                            || length > 120000
+                            || !(2..=REGION_PATH_LIMIT).contains(&n)
+                            || [a, b]
+                                .iter()
+                                .any(|&v| out.nodes[v as usize].kind == SiteKind::Transit)
+                            || seen[a as usize * index.n + b as usize]
+                        {
+                            return None;
+                        }
+                        seen[a as usize * index.n + b as usize] = true;
+                        let mut path = Vec::with_capacity(n);
+                        let mut visited = [0u64; 8];
+                        let mut measured = 0u32;
+                        for _ in 0..n {
+                            let v = r.u16()?;
+                            if v as usize >= index.n {
+                                return None;
+                            }
+                            let word = &mut visited[v as usize / 64];
+                            let bit = 1u64 << (v % 64);
+                            if *word & bit != 0 {
+                                return None;
+                            }
+                            *word |= bit;
+                            if let Some(&prev) = path.last() {
+                                measured = measured.checked_add(index.get(prev, v)?)?;
+                            }
+                            path.push(v);
+                        }
+                        if path.first() != Some(&a) || path.last() != Some(&b) {
+                            return None;
+                        }
+                        if measured != length {
+                            return None;
+                        }
+                        out.links.push(RegionalLink {
+                            a,
+                            b,
+                            length,
+                            quarry: gate == 1,
+                            path,
+                        });
+                    }
+                    self.remaining -= lc;
+                    if self.remaining > 0 {
+                        return Some(false);
+                    }
+                    self.seen_links = Vec::new();
+                }
+            }
+            7 => {
+                if self.version >= 4 {
+                    let count = r.u16()? as usize;
+                    if count > 768 {
+                        return None;
+                    }
+                    let region = out.region.as_ref()?;
+                    let mut keys = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let (faction, id, sightings, female, level, n) =
+                            (r.u32()?, r.u32()?, r.u16()?, r.u8()?, r.u8()?, r.u8()?);
+                        if region
+                            .factions
+                            .binary_search_by_key(&faction, |f| f.id)
+                            .is_err()
+                            || !valid_id(id)
+                            || sightings < 2
+                            || female > 1
+                            || !(1..=40).contains(&level)
+                        {
+                            return None;
+                        }
+                        let name = r.text(n as usize)?;
+                        keys.push((faction, id));
+                        out.actors.push(ActorCandidate {
+                            faction,
+                            id,
+                            sightings,
+                            female: female == 1,
+                            level,
+                            name,
+                        });
+                    }
+                    keys.sort_unstable();
+                    if keys.windows(2).any(|p| p[0] == p[1]) {
+                        return None;
+                    }
+                    self.remaining = r.u16()? as usize;
+                    if self.remaining > 768 {
+                        return None;
+                    }
+                }
+            }
+            8 => {
+                if self.version >= 4 {
+                    let count = self.remaining.min(96);
+                    for _ in 0..count {
+                        let (a, b, n) = (r.u16()?, r.u16()?, r.u8()? as usize);
+                        if a >= b {
+                            return None;
+                        }
+                        let length = index.get(a, b)?;
+                        if !(2..=40).contains(&n) {
+                            return None;
+                        }
+                        let (raw, rest) = r.0.split_at_checked(n * 12)?;
+                        r.0 = rest;
+                        if crate::routes::distance(
+                            EdgeGeometry::point(raw)?,
+                            out.nodes[a as usize].position,
+                        ) > 16.
+                            || crate::routes::distance(
+                                EdgeGeometry::point(&raw[(n - 1) * 12..])?,
+                                out.nodes[b as usize].position,
+                            ) > 16.
+                        {
+                            return None;
+                        }
+                        let geometry = EdgeGeometry {
+                            bytes: raw.to_vec(),
+                            length,
+                            trail: std::sync::OnceLock::new(),
+                        };
+                        if out.paths.insert((a, b), geometry).is_some() {
+                            return None;
+                        }
+                    }
+                    self.remaining -= count;
+                    if self.remaining > 0 {
+                        return Some(false);
+                    }
+                }
+            }
+            9 => return Some(true),
+            _ => return None,
         }
-        if version >= 3 {
-            out.region = Some(RegionalAtlas::read(&mut r, &out)?);
+        self.stage += 1;
+        if self.stage == 9 && !r.0.is_empty() {
+            return None;
         }
-        if version >= 4 {
-            let count = r.u16()? as usize;
-            if count > 768 {
-                return None;
-            }
-            let region = out.region.as_ref()?;
-            let factions: std::collections::BTreeSet<_> =
-                region.factions.iter().map(|f| f.id).collect();
-            let mut seen = std::collections::BTreeSet::new();
-            for _ in 0..count {
-                let (faction, id, sightings, female, level, n) =
-                    (r.u32()?, r.u32()?, r.u16()?, r.u8()?, r.u8()?, r.u8()?);
-                if !factions.contains(&faction)
-                    || !valid_id(id)
-                    || sightings < 2
-                    || female > 1
-                    || !(1..=40).contains(&level)
-                    || !seen.insert((faction, id))
-                {
-                    return None;
-                }
-                let name = r.text(n as usize)?;
-                out.actors.push(ActorCandidate {
-                    faction,
-                    id,
-                    sightings,
-                    female: female == 1,
-                    level,
-                    name,
-                });
-            }
-            let count = r.u16()? as usize;
-            if count > 768 {
-                return None;
-            }
-            let edges: std::collections::BTreeMap<_, _> =
-                out.edges.iter().map(|e| ((e.a, e.b), e.length)).collect();
-            for _ in 0..count {
-                let (a, b, n) = (r.u16()?, r.u16()?, r.u8()? as usize);
-                let length = *edges.get(&(a, b))?;
-                if !(2..=40).contains(&n) {
-                    return None;
-                }
-                let (raw, rest) = r.0.split_at_checked(n * 12)?;
-                r.0 = rest;
-                if crate::routes::distance(
-                    EdgeGeometry::point(raw)?,
-                    out.nodes[a as usize].position,
-                ) > 16.
-                    || crate::routes::distance(
-                        EdgeGeometry::point(&raw[(n - 1) * 12..])?,
-                        out.nodes[b as usize].position,
-                    ) > 16.
-                {
-                    return None;
-                }
-                let geometry = EdgeGeometry {
-                    bytes: raw.to_vec(),
-                    length,
-                    trail: std::sync::OnceLock::new(),
-                };
-                if out.paths.insert((a, b), geometry).is_some() {
-                    return None;
-                }
-            }
-        }
-        r.0.is_empty().then_some(out)
+        Some(self.stage == 9)
+    }
+    pub fn finish(self) -> Option<Atlas> {
+        (self.stage == 9 && self.r.0.is_empty()).then_some(self.out)
+    }
+}
+
+impl Atlas {
+    pub fn from_bake(bytes: &[u8]) -> Option<Self> {
+        let mut decoder = AtlasDecoder::from_bake(bytes)?;
+        while !decoder.step()? {}
+        decoder.finish()
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut decoder = AtlasDecoder::new(bytes, &["FalloutNV.esm"])?;
+        while !decoder.step()? {}
+        decoder.finish()
     }
     pub fn route_to_hub(&self, node: usize, hub: usize) -> Option<HubRoute> {
         *self.logistics.get(node)?.hubs.get(hub)?
@@ -591,13 +784,13 @@ impl Atlas {
 }
 
 impl RegionalAtlas {
-    fn read(r: &mut Reader<'_>, atlas: &Atlas) -> Option<Self> {
+    fn read_header(r: &mut Reader<'_>, atlas: &Atlas) -> Option<Self> {
         let fc = r.u16()? as usize;
         if fc > 1024 {
             return None;
         }
         let valid = |id| crate::routes::valid_baked_id(id, atlas.plugins.len());
-        let mut out = Self::default();
+        let mut out = RegionalAtlas::default();
         let mut last = 0;
         for _ in 0..fc {
             let id = r.u32()?;
@@ -616,11 +809,10 @@ impl RegionalAtlas {
             if n > 8 {
                 return None;
             }
-            let mut seen = std::collections::BTreeSet::new();
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(n as usize);
             for _ in 0..n {
                 let (f, count) = (r.u16()?, r.u16()?);
-                if f as usize >= fc || count == 0 || !seen.insert(f) {
+                if f as usize >= fc || count == 0 || out.iter().any(|&(id, _)| id == f) {
                     return None;
                 }
                 out.push((f, count));
@@ -678,7 +870,7 @@ impl RegionalAtlas {
         if mojave != 1 {
             return None;
         }
-        let mut hubs = std::collections::BTreeSet::new();
+        let mut hubs = [false; TOWNS.len()];
         let mut sites = 0;
         for _ in &atlas.nodes {
             let (kind, hub, actors) = (r.u8()?, r.u8()?, r.u16()?);
@@ -686,7 +878,12 @@ impl RegionalAtlas {
                 (0, 255) => SiteKind::Transit,
                 (1, 255) => SiteKind::Market,
                 (2, 255) => SiteKind::Post,
-                (3, h) if (h as usize) < TOWNS.len() && hubs.insert(h) => SiteKind::Hub(h),
+                (3, h)
+                    if (h as usize) < TOWNS.len()
+                        && !std::mem::replace(&mut hubs[h as usize], true) =>
+                {
+                    SiteKind::Hub(h)
+                }
                 _ => return None,
             };
             sites += usize::from(kind != SiteKind::Transit);
@@ -703,54 +900,9 @@ impl RegionalAtlas {
         if sites > REGION_SITE_LIMIT {
             return None;
         }
-        let lc = r.u16()? as usize;
-        if lc > REGION_LINK_LIMIT {
-            return None;
-        }
-        let edges = atlas
-            .edges
-            .iter()
-            .map(|e| ((e.a, e.b), e.length))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let mut seen = std::collections::BTreeSet::new();
-        for _ in 0..lc {
-            let (a, b, length, gate, n) = (r.u16()?, r.u16()?, r.u32()?, r.u8()?, r.u8()? as usize);
-            if a >= b
-                || b as usize >= out.nodes.len()
-                || gate > 1
-                || length == 0
-                || length > 120000
-                || !(2..=REGION_PATH_LIMIT).contains(&n)
-                || [a, b]
-                    .iter()
-                    .any(|&v| out.nodes[v as usize].kind == SiteKind::Transit)
-                || !seen.insert((a, b))
-            {
-                return None;
-            }
-            let path = (0..n).map(|_| r.u16()).collect::<Option<Vec<_>>>()?;
-            if path.first() != Some(&a)
-                || path.last() != Some(&b)
-                || path.iter().collect::<std::collections::BTreeSet<_>>().len() != n
-            {
-                return None;
-            }
-            let measured = path.windows(2).try_fold(0u32, |d, p| {
-                d.checked_add(*edges.get(&(p[0].min(p[1]), p[0].max(p[1])))?)
-            })?;
-            if measured != length {
-                return None;
-            }
-            out.links.push(RegionalLink {
-                a,
-                b,
-                length,
-                quarry: gate == 1,
-                path,
-            });
-        }
         Some(out)
     }
+
     pub fn presence_report(&self, evidence: &Presence) -> String {
         if evidence.is_empty() {
             return "none verified".into();

@@ -163,14 +163,14 @@ if "--multi" in sys.argv or "--missing-plugin" in sys.argv:
 # A large regional bake with protected and candidate worldspaces. The mock
 # player moves among DLC maps, but none has an eligible native spawn window.
 regional_world = 0x01000011
-if "--regional" in sys.argv:
+if "--regional" in sys.argv or "--fuel-stress" in sys.argv:
     def regional_call(name, ref, args):
         if name=="GetParentWorldspace" and ref==20:
             return Variant("form",regional_world)
         return road.call(name,ref,args)
     calls["call"]=regional_call
 
-if "--regional-live" in sys.argv or "--foreign-market" in sys.argv or "--regional" in sys.argv:
+if "--regional-live" in sys.argv or "--foreign-market" in sys.argv or "--regional" in sys.argv or "--fuel-stress" in sys.argv:
     # Bake slot 4 is deliberately engine slot 7. Foreign inventory later
     # remaps to slot 9 on a simulated save reload.
     current_slot=7
@@ -226,12 +226,26 @@ def instantiate(path, imports):
 invoke = instantiate("mod.wasm", calls)
 
 
+booting = False
+
 def event(name, data=None):
+    global booting
     assert (data[0] if name == "combat" else name) in subscriptions
     invoke("on-event", Variant(name, data))
     if name in ("game-loaded","new-game"):
+        booting = True
         for worker in workers.values():
             worker("on-event", Variant(name, data))
+    elif name == "tick" and booting and not menu and "--fuel-stress" not in sys.argv:
+        ctx=record(calling_ref=None,self_ref=None,unit="console")
+        for _ in range(80):
+            status=invoke("call-function",7,[],ctx).payload
+            if "initializing:" not in status:
+                booting=False
+                break
+            invoke("on-event", Variant(name,data))
+        else:
+            raise AssertionError("initialization did not finish")
 
 
 assert invoke("init") is None
@@ -251,6 +265,54 @@ if split:
     ]:
         result = workers[PATROLS]("on-interop-call", caller, "traffic_v1", body)
         assert result.code == reason
+
+if "--fuel-stress" in sys.argv:
+    ctx=record(calling_ref=None,self_ref=None,unit="console")
+    def cmd(n,arg=None):
+        return invoke("call-function",n,[] if arg is None else [Variant("int",arg)],ctx).payload
+    def boot():
+        costs=[]
+        phases=[]
+        status=cmd(7)
+        for i in range(80):
+            phases.append(status)
+            event("tick",0.5)
+            costs.append(fuel[-1])
+            status=cmd(7)
+            if "initializing:" not in status:
+                break
+            # BeforeSave cannot overwrite a snapshot while initializing.
+            prior=saved.get("mojave")
+            event("before-save")
+            assert saved.get("mojave")==prior, "partial initialization overwrote save"
+        else:
+            raise AssertionError("boot did not finish")
+        print(f"Boot: {len(costs)} ticks; peak {max(costs):,} ({phases[costs.index(max(costs))]}); total {sum(costs):,}")
+        return max(costs)
+    road.mojave=False
+    limit=0
+    event("new-game")
+    startup=boot()
+    assert "512 reachable markers | 4096 connections | 8192 item IDs" in cmd(22),cmd(22)
+    assert "768 screened actor candidates" in cmd(27),cmd(27)
+    assert "512 worlds" in cmd(26),cmd(26)
+    assert "96 sites / 384 routes" in cmd(24),cmd(24)
+    assert all("baked" in cmd(18,i) for i in range(21)),[cmd(18,i) for i in range(21)]
+    assert not agents and not road.actors
+    begin=len(fuel)
+    for day in range(1,9):
+        days=float(day)
+        for _ in range(30):event("tick",0.5)
+        assert json.loads(saved["mojave"])["cursor"]==day*144
+    advance=max(fuel[begin:])
+    event("before-save")
+    before=json.loads(saved["mojave"])
+    event("game-loaded")
+    reload_peak=boot()
+    assert before==json.loads(saved["mojave"]), "cached reload changed state"
+    print(f"Catch-up peak {advance:,}; cached reload peak {reload_peak:,}; overall peak {max(fuel):,}")
+    assert max(fuel)<5_000_000, ("fuel headroom regression",max(fuel))
+    sys.exit(0)
 
 if "--regional" in sys.argv:
     ctx=record(calling_ref=None,self_ref=None,unit="console")

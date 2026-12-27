@@ -1,4 +1,4 @@
-use alife_fnv::atlas::{Atlas, ItemKind};
+use alife_fnv::atlas::{Atlas, AtlasDecoder, ItemKind};
 
 fn sample() -> Vec<u8> {
     let mut b = vec![1, 2, 0, 1, 0, 2, 0, 1];
@@ -96,6 +96,16 @@ fn atlas_keeps_plugin_scoped_items_and_nodes() {
     assert_eq!(atlas.item(0x0100012d), Some(ItemKind::Ammo));
     assert_eq!(atlas.item(301), None);
     assert!(atlas.report(Some(1)).contains("DLC.esm:000009"));
+    // The staged path never publishes partial data and has identical output.
+    let incomplete = AtlasDecoder::from_bake(&wrapper).unwrap();
+    assert!(incomplete.finish().is_none());
+    let mut staged = AtlasDecoder::from_bake(&wrapper).unwrap();
+    let mut steps = 1;
+    while !staged.step().unwrap() {
+        steps += 1;
+    }
+    assert!(steps >= 9);
+    assert_eq!(staged.finish().unwrap().report(None), atlas.report(None));
     // Unknown origin slot must fail, not map to the base master.
     let pos = wrapper.len() - data.len() + 8 + 28 + 3;
     wrapper[pos] = 2;
@@ -145,4 +155,10 @@ fn regional_atlas_requires_real_connected_paths_and_world_policy() {
     for n in 0..b.len() {
         assert!(Atlas::decode(&b[..n]).is_none());
     }
+    // Repeating a legitimate edge produces the advertised total length
+    // but is not a legitimate simple regional path.
+    let mut cyclic = b[..b.len() - 10].to_vec();
+    cyclic.extend(360u32.to_le_bytes());
+    cyclic.extend([0, 4, 0, 0, 1, 0, 0, 0, 1, 0]);
+    assert!(Atlas::decode(&cyclic).is_none());
 }

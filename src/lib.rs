@@ -322,7 +322,14 @@ impl World {
         }
     }
     pub fn configure_region(&mut self, plan: Option<region::Plan>, enabled: bool) {
-        self.regional_plan = plan.map(Arc::new);
+        self.configure_region_shared(plan.map(Arc::new), enabled);
+    }
+    pub(crate) fn configure_region_shared(
+        &mut self,
+        plan: Option<Arc<region::Plan>>,
+        enabled: bool,
+    ) {
+        self.regional_plan = plan;
         self.regional_enabled = enabled;
         if let Some(p) = &self.regional_plan {
             if enabled {

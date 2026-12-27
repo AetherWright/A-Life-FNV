@@ -54,7 +54,57 @@ def make():
 
     p,q=m.center(m.HUBS[0]),m.center(m.HUBS[1])
     line=[(p[0]+(q[0]-p[0])*j/159,p[1]+(q[1]-p[1])*j/159,8370.) for j in range(160)]
-    return m.payload(dict(plugins=[dict(name=n) for n in ["FalloutNV.esm","DeadMoney.esm","HonestHearts.esm","LonesomeRoad.esm","Marines.esp"]+[f"Fixture{i}.esp" for i in range(80)]],
-                          grids=[],lanes={0:line},forms=catalog,atlas=a))
+    graph=dict(plugins=[dict(name=n) for n in ["FalloutNV.esm","DeadMoney.esm","HonestHearts.esm","LonesomeRoad.esm","Marines.esp"]+[f"Fixture{i}.esp" for i in range(80)]],
+               grids=[],lanes={0:line},forms=catalog,atlas=a)
+    if "--heavy" in sys.argv:
+        # Exercise every major decoding dimension at its format ceiling.
+        # Keep the original chain/hub routes valid and add longer edges
+        # (same or greater distance) and long regional paths.
+        def line(p,q,n):
+            return [tuple(x+(y-x)*k/(n-1) for x,y in zip(p,q)) for k in range(n)]
+        legacy=[(*m.center(h),8370.) for h in m.HUBS]
+        graph["lanes"]={i:line(legacy[u],legacy[v],1536) for i,(u,v) in enumerate(m.LANES)}
+        stations=[(-120000.+i*16000,22000.+(i%2)*5000,8370.) for i in range(7)]
+        graph["ranger"]=dict(anchors=[dict(id=0x150000+i,xyz=p) for i,p in enumerate(stations)],
+            lanes={i:line(stations[u],stations[v],1536) for i,(u,v) in enumerate(m.RANGER_LANES,10)})
+        existing={(u,v) for u,v,_ in a["edges"]}
+        for span in range(2,32):
+            for u in range(512-span):
+                v=u+span
+                if (u,v) not in existing and len(a["edges"])<4096:
+                    a["edges"].append((u,v,span*750))
+                    existing.add((u,v))
+        a["edges"].sort()
+        items={fid:kind for fid,kind in a["items"]}
+        for fid in range(0x100000,0x102100):
+            if len(items)==8192:break
+            items[fid]=1+fid%3
+        a["items"]=sorted(items.items())
+        factions=dict(r["factions"])
+        for i in range(1024-len(factions)):
+            factions[0x04010000+i]=f"Stress faction {i}"
+        r["factions"]=sorted(factions.items())
+        presence=[(0xA46E7,12)]+[(fid,2) for fid in list(factions)[2:9]]
+        for row in r["nodes"]:
+            row["actors"]=max(row["actors"],26)
+            row["factions"]=presence
+        for i in range(508):
+            r["worlds"].append(dict(id=0x04001000+i,editor=f"Unmanaged{i}",policy=3,factions=[]))
+        r["worlds"][0]["factions"]=presence
+        r["worlds"].sort(key=lambda w:w["id"])
+        sites=[i for i,row in enumerate(r["nodes"]) if row["kind"]!=0]
+        pairs={(l["a"],l["b"]) for l in r["links"]}
+        for u in sites:
+            for v in sites:
+                if 30<=v-u<=63 and (u,v) not in pairs and len(r["links"])<384:
+                    r["links"].append(dict(a=u,b=v,length=(v-u)*750,quarry=False,path=list(range(u,v+1))))
+                    pairs.add((u,v))
+        assert len(r["links"])==384
+        r["links"].sort(key=lambda l:(l["a"],l["b"]))
+        a["live"]["actors"].extend(dict(faction=0xA46E7,id=0x04010000+i,count=3,female=bool(i%2),level=18,name=f"Stress candidate {i}") for i in range(767))
+        a["live"]["paths"]=[dict(a=u,b=v,points=line(a["nodes"][u]["xyz"],a["nodes"][v]["xyz"],40)) for u,v,_ in a["edges"][:768]]
+        # Include all original chain edges for the live-geometry cache.
+        print("Stress fixture:",len(a["nodes"]),len(a["edges"]),len(a["items"]),len(r["factions"]),len(r["worlds"]),len(r["links"]),len(a["live"]["actors"]),len(a["live"]["paths"]))
+    return m.payload(graph)
 if __name__=="__main__":
     Path(sys.argv[1]).write_bytes(make())

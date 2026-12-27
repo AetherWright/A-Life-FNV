@@ -2,11 +2,13 @@
 use super::*;
 use crate::routes::{distance, near, Point, Trail, GAP, LIMIT};
 use nvforever_codemod::refs;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Default)]
 pub(super) struct Survey {
     baked: [bool; ROADS.len()],
-    paths: [Option<Trail>; ROADS.len()],
+    paths: [Option<Arc<Trail>>; ROADS.len()],
+    next: usize,
     recording: Option<(usize, Vec<Point>)>,
     note: String,
 }
@@ -96,17 +98,76 @@ pub(super) fn plugin_report() -> String {
     )
 }
 
+static ATLAS: OnceLock<Option<crate::atlas::Atlas>> = OnceLock::new();
+thread_local! {
+    static DECODER: RefCell<Option<crate::atlas::AtlasDecoder<'static>>> = const { RefCell::new(None) };
+}
 pub(super) fn atlas() -> Option<&'static crate::atlas::Atlas> {
-    static ATLAS: std::sync::OnceLock<Option<crate::atlas::Atlas>> = std::sync::OnceLock::new();
-    ATLAS
-        .get_or_init(|| crate::atlas::Atlas::from_bake(bake()))
-        .as_ref()
+    ATLAS.get().and_then(Option::as_ref)
+}
+pub(super) fn atlas_phase() -> &'static str {
+    DECODER.with_borrow(|d| d.as_ref().map_or("baked map", |d| d.phase()))
+}
+/// Advance one bounded phase per gameplay callback. Cache successful
+/// validation (or rejection) for subsequent saves in this Wasm instance.
+pub(super) fn advance_atlas() -> bool {
+    if ATLAS.get().is_some() {
+        return true;
+    }
+    DECODER.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            let data = bake();
+            let Some(decoder) = crate::atlas::AtlasDecoder::from_bake(data) else {
+                if crate::routes::atlas_data(data).is_some() {
+                    log::write(log::Level::Warn, "A-Life: invalid atlas header");
+                }
+                let _ = ATLAS.set(None);
+                return true;
+            };
+            *slot = Some(decoder);
+            return false;
+        }
+        match slot.as_mut().unwrap().step() {
+            Some(false) => false,
+            Some(true) => {
+                let _ = ATLAS.set(slot.take().and_then(|d| d.finish()));
+                true
+            }
+            None => {
+                *slot = None;
+                let _ = ATLAS.set(None);
+                log::write(log::Level::Warn, "A-Life: rejected invalid baked atlas");
+                true
+            }
+        }
+    })
 }
 
+/// Immutable regional routing plan depends only on the verified bake, not
+/// on a save's stock, quest gates or live actors.
+pub(super) fn plan() -> Option<Arc<region::Plan>> {
+    static PLAN: OnceLock<Option<Arc<region::Plan>>> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        region::Plan::from_atlas(
+            atlas()?,
+            crate::routes::baked_form(base_bake(), 4),
+            crate::routes::baked_form(base_bake(), 6),
+        )
+        .map(Arc::new)
+    })
+    .clone()
+}
+static BAKED: [OnceLock<Option<Arc<Trail>>>; ROADS.len()] =
+    [const { OnceLock::new() }; ROADS.len()];
+static RANGER: OnceLock<Option<crate::routes::RangerBake<'static>>> = OnceLock::new();
+static RANGER_INVALID: OnceLock<()> = OnceLock::new();
+
 impl Survey {
-    pub fn load(&mut self) {
+    /// At most three uncached paths per call. Recorded routes are per-save;
+    /// immutable baked routes are shared across saves without re-decoding.
+    pub fn load_step(&mut self) -> bool {
         let lanes = base_bake();
-        if lanes.is_empty() && !cfg!(feature = "debug-proxies") {
+        if self.next == 0 && lanes.is_empty() && !cfg!(feature = "debug-proxies") {
             let note = if raw_bake().is_empty() {
                 "A-Life: no baked map. Run mojave.py from the A-Life FNV GitHub page for better road traffic."
             } else {
@@ -117,25 +178,54 @@ impl Survey {
                 let _ = nvforever_codemod::ui::show_message(note);
             }
         }
-        let extra = crate::routes::ranger_trails(lanes);
-        if let Some(extra) = extra {
-            for (i, trail) in extra.into_iter().enumerate().skip(map::LEGACY_ROADS) {
-                self.baked[i] = trail.is_some();
-                self.paths[i] = trail;
-            }
-        }
-        for (i, path) in self.paths.iter_mut().enumerate().take(map::LEGACY_ROADS) {
-            if let Some(bytes) = storage::get(&key(i)) {
-                *path = Trail::decode(i, &bytes);
-                if path.is_none() {
+        let ranger = RANGER
+            .get_or_init(|| crate::routes::RangerBake::read(lanes))
+            .as_ref();
+        let mut work = 0;
+        while self.next < ROADS.len() && work < 3 {
+            let i = self.next;
+            self.next += 1;
+            if i < map::LEGACY_ROADS {
+                if let Some(bytes) = storage::get(&key(i)) {
+                    work += 1;
+                    if let Some(path) = Trail::decode(i, &bytes) {
+                        self.paths[i] = Some(Arc::new(path));
+                        continue;
+                    }
                     log::write(log::Level::Warn, "A-Life ignored invalid road data");
                 }
             }
-            if path.is_none() {
-                *path = crate::routes::baked(i, lanes);
-                self.baked[i] = path.is_some();
+            if i >= map::LEGACY_ROADS && (ranger.is_none() || RANGER_INVALID.get().is_some()) {
+                continue;
+            }
+            if BAKED[i].get().is_none() && !lanes.is_empty() {
+                work += 1;
+            }
+            self.paths[i] = BAKED[i]
+                .get_or_init(|| {
+                    if i < map::LEGACY_ROADS {
+                        crate::routes::baked(i, lanes).map(Arc::new)
+                    } else {
+                        match ranger?.trail(i) {
+                            Some(p) => p.map(Arc::new),
+                            None => {
+                                let _ = RANGER_INVALID.set(());
+                                None
+                            }
+                        }
+                    }
+                })
+                .clone();
+            self.baked[i] = self.paths[i].is_some();
+        }
+        if self.next == ROADS.len() && RANGER_INVALID.get().is_some() {
+            // Preserve the previous all-or-none validation of Ranger lanes.
+            for i in map::LEGACY_ROADS..ROADS.len() {
+                self.paths[i] = None;
+                self.baked[i] = false;
             }
         }
+        self.next == ROADS.len()
     }
 
     pub fn configure(&self, w: &mut World) {
@@ -211,7 +301,7 @@ impl Survey {
     }
 
     pub fn get(&self, p: Party) -> Option<&Trail> {
-        self.paths[p.road].as_ref()
+        self.paths[p.road].as_deref()
     }
 
     pub fn projection(&self, p: Party, fraction: f32) -> Option<(Point, Point, f32)> {
@@ -321,7 +411,7 @@ impl Survey {
                 return e.message;
             }
             self.baked[i] = false;
-            self.paths[i] = Some(path);
+            self.paths[i] = Some(Arc::new(path));
             self.recording = None;
             self.note = "Survey complete".into();
             return self.report(i);

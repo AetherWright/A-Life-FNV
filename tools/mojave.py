@@ -1463,8 +1463,8 @@ def personalize(template, dest, lanes):
         files = {key: src.read(key) for key in names}
     for i, mod in enumerate(ids):
         meta = tomllib.loads(files[names[2 * i]].decode())
-        if meta["id"] != mod or meta["version"] != "0.19.0":
-            raise ValueError("use the original 0.19.0 ZIP")
+        if meta["id"] != mod or meta["version"] != "0.19.1":
+            raise ValueError("use the original 0.19.1 ZIP")
     core = files[names[1]]
     if core.count(SLOT) != 1:
         raise ValueError("expected exactly one empty road slot. Use a fresh template.")
@@ -1504,7 +1504,7 @@ def main():
     mode.add_argument(
         "--template",
         type=Path,
-        help="fill the data slot in a clean 0.19.0 ZIP (no Rust needed)",
+        help="fill the data slot in a clean 0.19.1 ZIP (no Rust needed)",
     )
     mode.add_argument(
         "--package", action="store_true", help="compile local routes into a private ZIP"
@@ -1554,7 +1554,7 @@ def main():
         if cursor > len(data) or not count:
             parser.error("invalid or empty lane data")
         args.out.mkdir(exist_ok=True, parents=True)
-        output = args.out / "ALife-FNV-0.19.0-local.zip"
+        output = args.out / "ALife-FNV-0.19.1-local.zip"
         personalize(args.template, output, original)
         print("Baked plugin order", names, flush=True)
         print(f"Reused {count} baked lanes and {cells} indexed cells from {args.reuse_roads}")
@@ -1605,7 +1605,7 @@ def main():
                 "No lanes passed validation. Inspect mojave.json before building."
             )
         if args.template:
-            output = args.out / "ALife-FNV-0.19.0-local.zip"
+            output = args.out / "ALife-FNV-0.19.1-local.zip"
             personalize(args.template, output, dest.read_bytes())
             print(output)
             return

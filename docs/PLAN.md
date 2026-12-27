@@ -369,3 +369,17 @@ budget; improve route handoff and procedural role screening based on live
 tests; support safe item role classification for dynamic freight and faction
 stock. Faction home bases, recruitment, territorial influence and warfare
 will need their own carefully bounded module; Zion migration remains later.
+
+## 0.19.1 — budgeted initialization and economic updates
+
+- Preserve v4 atlas and save schemas; reuse existing local bakes.
+- Stage decode before publication, replacing temporary tree-based edge
+  indexes and path duplicate sets with bounded dense storage and bitsets.
+- Share validated immutable road, atlas and regional plan data across saves.
+  Load saved road surveys in bounded batches; leave snapshots untouched
+  until the complete world is ready.
+- Reuse depot and incoming-shipment lookups during hourly search. Separate
+  regional catch-up from native actor promotion and snapshot publication.
+- Guard the 10M fuel cap with a capacity-scale 85-plugin synthetic bake,
+  maximum lane sizes, eight days of catch-up and a cached reload. No new
+  simulation population or warfare features in this patch.

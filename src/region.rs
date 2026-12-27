@@ -102,8 +102,8 @@ impl Plan {
         {
             return None;
         }
-        let ncr = ncr.and_then(|id| stable_id(atlas, id));
-        let legion = legion.and_then(|id| stable_id(atlas, id));
+        let ncr_key = ncr.and_then(|id| stable_id(atlas, id));
+        let legion_key = legion.and_then(|id| stable_id(atlas, id));
         let mut slots = Vec::new();
         for (i, row) in region.nodes.iter().enumerate() {
             if row.kind == SiteKind::Transit {
@@ -122,14 +122,13 @@ impl Plan {
                 .next()
                 .filter(|_| max >= 2 && strongest.next().is_none())
                 .and_then(|(f, _)| region.factions.get(*f as usize));
-            let political = |key: &Option<String>| {
+            let political = |id: Option<u32>| {
                 row.factions.iter().find_map(|&(f, count)| {
                     let item = region.factions.get(f as usize)?;
-                    (key.is_some() && stable_id(atlas, item.id).as_ref() == key.as_ref())
-                        .then_some((item, count))
+                    (Some(item.id) == id).then_some((item, count))
                 })
             };
-            let (ncr_evidence, legion_evidence) = (political(&ncr), political(&legion));
+            let (ncr_evidence, legion_evidence) = (political(ncr), political(legion));
             let contested = ncr_evidence.is_some() && legion_evidence.is_some();
             let f = match (ncr_evidence, legion_evidence) {
                 (Some((item, count)), None) | (None, Some((item, count))) if count >= 2 => {
@@ -151,10 +150,10 @@ impl Plan {
             slots.push((i, site));
         }
         slots.sort_by(|(_, a), (_, b)| a.key.cmp(&b.key));
-        let mut by_node = BTreeMap::new();
+        let mut by_node = vec![None; atlas.nodes.len()];
         let mut out = Self {
-            ncr,
-            legion,
+            ncr: ncr_key,
+            legion: legion_key,
             ..Self::default()
         };
         for (i, s) in slots {
@@ -162,14 +161,11 @@ impl Plan {
             if out.indexes.insert(s.key.clone(), j).is_some() {
                 return None;
             }
-            by_node.insert(i, j);
+            by_node[i] = Some(j);
             out.sites.push(s);
         }
         for link in &region.links {
-            let (a, b) = (
-                *by_node.get(&(link.a as usize))?,
-                *by_node.get(&(link.b as usize))?,
-            );
+            let (a, b) = (by_node[link.a as usize]?, by_node[link.b as usize]?);
             let cuts = link
                 .path
                 .iter()
@@ -431,13 +427,6 @@ impl State {
         }
         before.abs_diff(after)
     }
-    fn incoming(&self, key: &str, g: Commodity) -> u16 {
-        self.freight
-            .iter()
-            .filter(|f| f.to == key)
-            .map(|f| count(&f.goods, g))
-            .sum()
-    }
     fn can_trade(&self, p: &Plan, r: &Route) -> bool {
         let (a, b) = (&p.sites[r.a], &p.sites[r.b]);
         // Do not invent trade between incompatible military camps. Civilian
@@ -540,9 +529,23 @@ impl State {
             if s.hub().is_some() {
                 continue;
             }
+            // Resolve this depot once, rather than searching the string-keyed
+            // tree twice per commodity. Zero quantities still remain absent.
+            let Some(goods) = self.stocks.get_mut(&s.key) else {
+                continue;
+            };
             for &g in &supported {
                 let rate = s.rate(g);
-                let n = self.change(s, ledger, water, g, rate);
+                let before = count(goods, g);
+                let after = if rate > 0 {
+                    before + (rate as u16).min(s.cap(g).saturating_sub(before))
+                } else {
+                    before.saturating_sub(rate.unsigned_abs())
+                };
+                if before != after {
+                    set(goods, g, after);
+                }
+                let n = before.abs_diff(after);
                 let total = if rate > 0 {
                     &mut self.stats.produced
                 } else {
@@ -558,6 +561,16 @@ impl State {
         let window =
             (0..SCAN.min(plan.routes.len())).map(|i| &plan.routes[(start + i) % plan.routes.len()]);
         self.scan = ((start + SCAN.min(plan.routes.len())) % plan.routes.len()) as u16;
+        // Resolve shipment destinations once and accumulate manifests in a
+        // transient dense table, not a string scan for every candidate good.
+        let mut incoming = vec![[0u16; 7]; plan.sites.len()];
+        for f in &self.freight {
+            if let Some(&i) = plan.indexes.get(&f.to) {
+                for (&g, &q) in &f.goods {
+                    incoming[i][g as usize] = incoming[i][g as usize].saturating_add(q);
+                }
+            }
+        }
         // One bounded search per hour. Most stock requests don't need a
         // host call, a Dijkstra or a live WorldSim resource.
         let mut best: Option<(u32, usize, usize, Goods, u8)> = None;
@@ -578,17 +591,17 @@ impl State {
             }
             for (from, to) in [(r.a, r.b), (r.b, r.a)] {
                 let (a, b) = (&plan.sites[from], &plan.sites[to]);
-                if self.store(a, ledger).is_none() || self.store(b, ledger).is_none() {
+                let (Some(src), Some(dst)) = (self.store(a, ledger), self.store(b, ledger)) else {
                     continue;
-                }
+                };
                 let mut lot = Goods::new();
                 let mut left = LOAD;
                 let mut score = 0u32;
                 for &g in &supported {
-                    let available = self.quantity(a, ledger, g).saturating_sub(a.cap(g) / 2);
+                    let available = count(src, g).saturating_sub(a.cap(g) / 2);
                     let need = (b.cap(g) * 3 / 4)
-                        .saturating_sub(self.quantity(b, ledger, g))
-                        .saturating_sub(self.incoming(&b.key, g));
+                        .saturating_sub(count(dst, g))
+                        .saturating_sub(incoming[to][g as usize]);
                     let q = left.min(available).min(need);
                     if q > 0 {
                         left -= q;

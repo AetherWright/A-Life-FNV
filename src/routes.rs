@@ -8,7 +8,15 @@ pub const GAP: f32 = 1250.;
 const HUB: f32 = 7200.;
 
 pub fn distance(a: Point, b: Point) -> f32 {
-    (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
+    let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    let square = x * x + y * y + z * z;
+    // Normal game coordinates fit comfortably in f32; sqrt compiles to
+    // a single Wasm instruction instead of two software hypot calls.
+    if square.is_finite() && square > 0. {
+        square.sqrt()
+    } else {
+        x.hypot(y).hypot(z)
+    }
 }
 
 pub fn near(p: Point, town: usize) -> bool {
@@ -55,16 +63,13 @@ impl Trail {
         if near(*points.first()?, b) {
             points.reverse();
         }
-        if !near(points[0], a)
-            || !near(*points.last()?, b)
-            || points.windows(2).any(|p| distance(p[0], p[1]) > GAP)
-        {
+        if !near(points[0], a) || !near(*points.last()?, b) {
             return None;
         }
         let line = Self::new(points)?;
         let [x, y] = center(a);
         let [u, v] = center(b);
-        (line.length() <= detour * (x - u).hypot(y - v)).then_some(line)
+        (line.length() <= detour * (x - u).hypot(y - v) && line.valid_gaps()).then_some(line)
     }
 
     // Fixed-width, per-road save key. Avoid a large JSON parse on game load.
@@ -94,6 +99,10 @@ impl Trail {
             })
             .collect();
         Self::validate(road, points, detour)
+    }
+
+    fn valid_gaps(&self) -> bool {
+        self.points.windows(2).all(|p| distance(p[0], p[1]) <= GAP)
     }
 
     pub fn length(&self) -> f32 {
@@ -300,43 +309,55 @@ pub fn atlas_data(bytes: &[u8]) -> Option<&[u8]> {
 
 /// Station anchors and lane geometry are generated together. Fail closed on
 /// absent markers, unmatched endpoints, excessive gaps or trailing data.
-pub fn ranger_trails(bytes: &[u8]) -> Option<[Option<Trail>; ROADS.len()]> {
-    let (_, _, data) = trailers(bytes)?;
-    let mut d = data.strip_prefix(b"ARGR")?;
-    let (&version, rest) = d.split_first()?;
-    if version != 1 {
-        return None;
-    }
-    d = rest;
-    let mut anchors = [None; TOWNS.len()];
-    for anchor in &mut anchors[crate::map::LEGACY_TOWNS..] {
-        let (row, rest) = d.split_at_checked(16)?;
-        d = rest;
-        let id = u32::from_le_bytes(row[..4].try_into().ok()?);
-        let p: Point = std::array::from_fn(|i| {
-            f32::from_le_bytes(row[4 + i * 4..8 + i * 4].try_into().unwrap())
-        });
-        if id == 0 {
-            continue;
-        }
-        if form_identity(bytes, id).is_none()
-            || p.iter().any(|v| !v.is_finite() || v.abs() > 500000.)
-        {
+pub struct RangerBake<'a> {
+    anchors: [Option<Point>; TOWNS.len()],
+    lanes: [&'a [u8]; ROADS.len()],
+}
+impl<'a> RangerBake<'a> {
+    pub fn read(bytes: &'a [u8]) -> Option<Self> {
+        let (_, _, data) = trailers(bytes)?;
+        let mut d = data.strip_prefix(b"ARGR")?;
+        let (&version, rest) = d.split_first()?;
+        if version != 1 {
             return None;
         }
-        *anchor = Some(p);
-    }
-    let mut out = std::array::from_fn(|_| None);
-    for i in LEGACY_ROADS..ROADS.len() {
-        let (count, rest) = d.split_at_checked(2)?;
-        let n = u16::from_le_bytes(count.try_into().ok()?) as usize;
-        if n == 1 || n > LIMIT {
-            return None;
-        }
-        let (raw, rest) = rest.split_at_checked(n * 12)?;
         d = rest;
-        if n == 0 {
-            continue;
+        let mut anchors = [None; TOWNS.len()];
+        for anchor in &mut anchors[crate::map::LEGACY_TOWNS..] {
+            let (row, rest) = d.split_at_checked(16)?;
+            d = rest;
+            let id = u32::from_le_bytes(row[..4].try_into().ok()?);
+            let p: Point = std::array::from_fn(|i| {
+                f32::from_le_bytes(row[4 + i * 4..8 + i * 4].try_into().unwrap())
+            });
+            if id == 0 {
+                continue;
+            }
+            if form_identity(bytes, id).is_none()
+                || p.iter().any(|v| !v.is_finite() || v.abs() > 500000.)
+            {
+                return None;
+            }
+            *anchor = Some(p);
+        }
+        let mut lanes = [&[][..]; ROADS.len()];
+        for lane in &mut lanes[LEGACY_ROADS..] {
+            let (count, rest) = d.split_at_checked(2)?;
+            let n = u16::from_le_bytes(count.try_into().ok()?) as usize;
+            if n == 1 || n > LIMIT {
+                return None;
+            }
+            let (raw, rest) = rest.split_at_checked(n * 12)?;
+            d = rest;
+            *lane = raw;
+        }
+        d.is_empty().then_some(Self { anchors, lanes })
+    }
+    /// None is invalid, Some(None) is an intentionally absent lane.
+    pub fn trail(&self, i: usize) -> Option<Option<Trail>> {
+        let raw = *self.lanes.get(i)?;
+        if raw.is_empty() {
+            return Some(None);
         }
         let points: Vec<Point> = raw
             .as_chunks::<12>()
@@ -347,18 +368,22 @@ pub fn ranger_trails(bytes: &[u8]) -> Option<[Option<Trail>; ROADS.len()]> {
             })
             .collect();
         let (a, b, _) = ROADS[i];
-        let (a, b) = (anchors[a]?, anchors[b]?);
-        if distance(points[0], a) > 300.
-            || distance(*points.last()?, b) > 300.
-            || points.windows(2).any(|p| distance(p[0], p[1]) > GAP)
-        {
+        let (a, b) = (self.anchors[a]?, self.anchors[b]?);
+        if distance(points[0], a) > 300. || distance(*points.last()?, b) > 300. {
             return None;
         }
         let trail = Trail::new(points)?;
-        if trail.length() > (distance(a, b) * 4.).max(3000.) {
+        if !trail.valid_gaps() || trail.length() > (distance(a, b) * 4.).max(3000.) {
             return None;
         }
-        out[i] = Some(trail);
+        Some(Some(trail))
     }
-    d.is_empty().then_some(out)
+}
+pub fn ranger_trails(bytes: &[u8]) -> Option<[Option<Trail>; ROADS.len()]> {
+    let bake = RangerBake::read(bytes)?;
+    let mut out = std::array::from_fn(|_| None);
+    for (i, lane) in out.iter_mut().enumerate().skip(LEGACY_ROADS) {
+        *lane = bake.trail(i)?;
+    }
+    Some(out)
 }
